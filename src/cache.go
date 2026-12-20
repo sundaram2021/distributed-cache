@@ -446,7 +446,6 @@ func (c *Cache) GetStats() CacheStats {
 	defer c.mu.RUnlock()
 
 	stats := *c.stats
-	stats.CurrentItems = int64(len(c.items))
 	stats.CurrentSize = c.currentSize
 	stats.MemoryUsage = c.getMemoryUsage()
 

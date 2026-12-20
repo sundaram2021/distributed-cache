@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-// ServeRESP serves a small string-command subset over an existing listener.
+// ServeRESP serves the Redis-compatible command subset over an existing listener.
 // Cancellation interrupts both Accept and idle client reads.
 func (cs *CacheServer) ServeRESP(ctx context.Context, l net.Listener, level ConsistencyLevel) error {
 	ctx, cancel := context.WithCancel(ctx)
@@ -134,12 +134,16 @@ func (s *respSession) null() {
 const readFailure = "-TRYAGAIN required replicas unavailable"
 
 func (s *respSession) read(key string) {
-	v, _, found, err := s.cs.Read(s.ctx, key, s.level)
+	v, found, err := s.cs.readRecord(s.ctx, key, s.level)
 	if err != nil {
 		s.line(readFailure)
 		return
 	}
-	s.optional(v, found)
+	if found && v.Kind != "" {
+		s.line("-" + errWrongType.Error())
+		return
+	}
+	s.optional(v.Value, found && v.Kind == "")
 }
 
 func (s *respSession) optional(value []byte, found bool) {
@@ -154,10 +158,10 @@ func (s *respSession) optional(value []byte, found bool) {
 // The actual mutation is serialized with other local writes, but this
 // does not exclude concurrent writers on different coordinators.
 func (s *respSession) refresh(key string) bool {
-	if s.level == ONE || len(s.cs.peers) <= 1 {
+	if s.cs.raft != nil || s.level == ONE || len(s.cs.peers) <= 1 {
 		return true
 	}
-	if _, _, _, err := s.cs.Read(s.ctx, key, s.level); err != nil {
+	if _, _, err := s.cs.readRecord(s.ctx, key, s.level); err != nil {
 		s.line(readFailure)
 		return false
 	}
@@ -167,7 +171,16 @@ func (s *respSession) refresh(key string) bool {
 func (s *respSession) change(key string, fn mutation) (record, bool, bool) {
 	r, existed, err := s.cs.coordinate(s.ctx, key, fn, s.level)
 	if err != nil {
-		if errors.Is(err, errSpan) {
+		var userError commandError
+		if errors.As(err, &userError) {
+			s.line(userError.Error())
+		} else if errors.Is(err, errWrongType) {
+			s.line("-" + errWrongType.Error())
+		} else if errors.Is(err, errRaftCapacity) {
+			s.line("-OOM Raft cache full")
+		} else if errors.Is(err, errRaftUnavailable) {
+			s.line(readFailure)
+		} else if errors.Is(err, errSpan) {
 			s.line("-ERR string exceeds maximum size")
 		} else if errors.Is(err, errNumber) {
 			s.line("-ERR value is not an integer or out of range")
@@ -207,6 +220,9 @@ func (s *respSession) increment(key string, delta int64) {
 	_, _, ok := s.change(key, func(r record, exists bool) (record, bool, error) {
 		var n int64
 		if exists {
+			if r.Kind != "" {
+				return record{}, false, errWrongType
+			}
 			v, err := strconv.ParseInt(string(r.Value), 10, 64)
 			if err != nil || strconv.FormatInt(v, 10) != string(r.Value) {
 				return record{}, false, errNumber
@@ -240,6 +256,9 @@ func (s *respSession) execute(a []string) bool {
 	}
 	if len(a) > 1 && len(a[1]) > maxKeyBytes && cmd != "PING" && cmd != "ECHO" {
 		s.line("-ERR key too long")
+		return false
+	}
+	if s.forwardRaft(cmd, a) {
 		return false
 	}
 	switch cmd {
@@ -314,10 +333,7 @@ func (s *respSession) execute(a []string) bool {
 			}
 		}
 		if cmd == "MGET" {
-			s.line("*" + strconv.Itoa(len(a)-1))
-			for _, k := range a[1:] {
-				s.read(k)
-			}
+			s.multiGet(a[1:])
 			break
 		}
 		count := int64(0)
@@ -330,7 +346,7 @@ func (s *respSession) execute(a []string) bool {
 				if exists {
 					count++
 				}
-			} else if _, _, exists, err := s.cs.Read(s.ctx, k, s.level); err != nil {
+			} else if _, exists, err := s.cs.readRecord(s.ctx, k, s.level); err != nil {
 				s.line(readFailure)
 				return false
 			} else if exists {
@@ -381,8 +397,52 @@ func (s *respSession) execute(a []string) bool {
 			delta = -delta
 		}
 		s.increment(a[1], delta)
+	case "HSET", "HMSET", "HSETNX", "HINCRBY", "HDEL":
+		s.runCollection("hash", cmd, a, true)
+	case "HGET", "HMGET", "HEXISTS", "HLEN", "HSTRLEN", "HKEYS", "HVALS", "HGETALL":
+		s.runCollection("hash", cmd, a, false)
+	case "SADD", "SREM":
+		s.runCollection("set", cmd, a, true)
+	case "SCARD", "SISMEMBER", "SMISMEMBER", "SMEMBERS":
+		s.runCollection("set", cmd, a, false)
+	case "LPUSH", "RPUSH", "LPUSHX", "RPUSHX", "LPOP", "RPOP", "LTRIM", "LSET":
+		s.runCollection("list", cmd, a, true)
+	case "LINDEX", "LRANGE", "LLEN":
+		s.runCollection("list", cmd, a, false)
+	case "ZADD", "ZREM", "ZINCRBY", "ZPOPMIN", "ZPOPMAX":
+		s.runCollection("zset", cmd, a, true)
+	case "ZRANGE", "ZREVRANGE", "ZRANGEBYSCORE", "ZREVRANGEBYSCORE", "ZRANK", "ZREVRANK", "ZSCORE", "ZMSCORE", "ZCARD", "ZCOUNT":
+		s.runCollection("zset", cmd, a, false)
 	default:
 		s.line("-ERR unknown command")
 	}
 	return false
+}
+
+// Bound the aggregate before emitting an array header. Repeating a large
+// value many times must not produce a partial frame through a follower.
+func (s *respSession) multiGet(keys []string) {
+	values := make([][]byte, len(keys))
+	present := make([]bool, len(keys))
+	budget := maxRaftReply - 4096
+	for i, key := range keys {
+		r, ok, err := s.cs.readRecord(s.ctx, key, s.level)
+		if err != nil {
+			s.line(readFailure)
+			return
+		}
+		if !ok || r.Kind != "" {
+			continue
+		}
+		budget -= len(r.Value)
+		if budget < 0 {
+			s.line("-ERR MGET reply too large")
+			return
+		}
+		values[i], present[i] = r.Value, true
+	}
+	s.line("*" + strconv.Itoa(len(keys)))
+	for i, v := range values {
+		s.optional(v, present[i])
+	}
 }

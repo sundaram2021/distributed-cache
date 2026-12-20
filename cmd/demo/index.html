@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Raft Lab · Distributed Cache</title>
+  <link rel="stylesheet" href="demo.css">
+  <script defer src="demo.js"></script>
+</head>
+<body>
+<svg class="sprites" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+  <symbol id="brand" viewBox="0 0 32 32"><path fill="#90acff" d="m1 23 15-8 15 8-15 8Z"/><path fill="#597bf6" d="m1 16 15-8 15 8-15 8Z"/><path fill="#234ceb" d="m1 9 15-8 15 8-15 8Z"/></symbol>
+  <symbol id="help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5"/><path d="M9 9a3 3 0 1 1 4.9 2.35c-1.1.84-1.9 1.4-1.9 2.65M12 17v.1"/></symbol>
+  <symbol id="play" viewBox="0 0 24 24"><path d="m6 4 13 8-13 8z"/></symbol>
+  <symbol id="stop" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"/></symbol>
+  <symbol id="restart" viewBox="0 0 24 24"><path d="M4 10a8 8 0 1 1 2 8M4 4v6h6"/></symbol>
+  <symbol id="server" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="6" rx="1.5"/><rect x="3" y="14" width="18" height="6" rx="1.5"/><path d="M7 7h.1M7 17h.1"/></symbol>
+  <symbol id="terminal" viewBox="0 0 24 24"><path d="m4 5 7 7-7 7M12 19h8"/></symbol>
+  <symbol id="pulse" viewBox="0 0 24 24"><path d="M2 12h5l3-9 4 18 3-9h5"/></symbol>
+  <symbol id="copy" viewBox="0 0 24 24"><rect x="9" y="9" width="12" height="12" rx="2"/><path d="M15 6V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h1"/></symbol>
+  <symbol id="close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+</svg>
+<header>
+  <div class="wrap bar">
+    <div class="brand"><svg aria-hidden="true"><use href="#brand"/></svg>Distributed Cache <span>/</span> <small>Raft Lab</small></div>
+    <button id="guide" class="text"><svg aria-hidden="true"><use href="#help"/></svg>How it works</button>
+  </div>
+</header>
+<main class="wrap">
+  <section class="intro">
+    <div><h1>Cluster overview</h1><p id="summary">Connecting to the three local nodes…</p></div>
+    <div class="buttons">
+      <button id="toggle" disabled><svg aria-hidden="true"><use href="#stop"/></svg><span>Stop leader</span></button>
+      <button id="test" class="primary" disabled><svg aria-hidden="true"><use href="#play"/></svg><span>Test failover</span></button>
+    </div>
+  </section>
+  <div id="notice" role="status" hidden></div>
+  <section class="network" aria-label="Local Raft topology">
+    <div class="metrics">
+      <div id="health" class="health"><i></i><span>Starting</span></div>
+      <dl>
+        <div><dt>Online</dt><dd id="online">—</dd></div>
+        <div><dt>Quorum</dt><dd>2</dd></div>
+        <div><dt>Term</dt><dd id="term">—</dd></div>
+      </dl>
+    </div>
+    <div class="wires" aria-hidden="true">
+      <svg viewBox="0 0 600 40" preserveAspectRatio="none">
+        <path d="M100 40V17Q100 7 110 7H490Q500 7 500 17V40M300 7V40"/>
+        <path id="w-a" d="M100 40V17Q100 7 110 7H300"/>
+        <path id="w-b" d="M300 7V40"/>
+        <path id="w-c" d="M500 40V17Q500 7 490 7H300"/>
+      </svg>
+    </div>
+    <div class="nodes"></div>
+  </section>
+  <div class="panels">
+    <section class="panel">
+      <h2><svg aria-hidden="true"><use href="#terminal"/></svg>Key inspector</h2>
+      <p>Send a request through a follower.</p>
+      <form id="editor">
+        <label>Key<input name="key" id="key" required autocomplete="off" spellcheck="false" value="release:version" maxlength="128"></label>
+        <label>Value<input name="value" id="value" autocomplete="off" spellcheck="false" value="v1.0.0" maxlength="1024"></label>
+        <div class="buttons">
+          <button id="write" class="primary" disabled>Write key</button>
+          <button id="read" type="button" disabled>Read key</button>
+        </div>
+      </form>
+      <output id="result" aria-live="polite">Waiting for a command</output>
+    </section>
+    <section class="panel">
+      <div class="heading">
+        <h2><svg aria-hidden="true"><use href="#pulse"/></svg>Activity</h2>
+        <button class="text" id="clear">Clear</button>
+      </div>
+      <p>Latest events in this browser, newest first.</p>
+      <ol id="log" aria-label="Cluster events"></ol>
+    </section>
+  </div>
+</main>
+<footer class="wrap"><span>Local session · 127.0.0.1</span><span>Ctrl+C in the terminal closes the cluster and clears its data.</span></footer>
+<template id="node">
+  <article>
+    <div class="nodeHeading">
+      <h3><svg aria-hidden="true"><use href="#server"/></svg><span></span></h3>
+      <strong></strong>
+    </div>
+    <dl>
+      <div><dt>Committed</dt><dd class="commit"></dd></div>
+      <div><dt>Applied</dt><dd class="applied"></dd></div>
+    </dl>
+    <div class="ports">
+      <span>HTTP <b></b></span>
+      <button class="text" title="Copy redis-cli command">RESP <b></b><svg aria-hidden="true"><use href="#copy"/></svg></button>
+    </div>
+  </article>
+</template>
+<dialog>
+  <div class="heading"><h2>How it works</h2><button class="text" id="dismiss" aria-label="Close"><svg aria-hidden="true"><use href="#close"/></svg></button></div>
+  <p>Three cache processes run on your machine. They elect a leader and need two votes to commit a write. A follower forwards client requests to the leader.</p>
+  <h3>Watch a failover</h3>
+  <p><b>Test failover</b> writes a unique probe, kills the leader, waits for a new one, reads the probe and restarts the old node from disk. Check Activity for each step.</p>
+  <h3>Try your own key</h3>
+  <p>Write a key, stop the leader and read the key once the election finishes. Restart the stopped node and watch its applied index catch up. To connect from a terminal, click a RESP port to copy a redis-cli command.</p>
+  <p>Each election advances the term. Committed is the log index agreed by a majority. Applied is the index processed by that node. Internal Raft entries also count.</p>
+  <p>Use disposable values. This local demo has no client password. Quitting the launcher removes all three data directories.</p>
+</dialog>
+</body>
+</html>

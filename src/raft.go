@@ -1,0 +1,376 @@
+package src
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/hashicorp/raft"
+	bolt "github.com/hashicorp/raft-boltdb/v2"
+	"go.etcd.io/bbolt"
+)
+
+var errRaftUnavailable = errors.New("raft leader or majority unavailable")
+var errRaftCapacity = errors.New("raft cache full")
+
+type raftGroup struct {
+	node   *raft.Raft
+	store  *bolt.BoltStore
+	net    *raft.NetworkTransport
+	stream *raftStream
+	id     string
+	state  *committedCache
+	// Only the leader runs mutations. A barrier at the start of each term
+	// commits an entry in this term and drains replay before serving clients.
+	gate      sync.Mutex
+	readyTerm uint64
+}
+
+func parseMembers(spec, id string) (raft.Configuration, []string, string, error) {
+	var membership raft.Configuration
+	var peers []string
+	var local string
+	seenID, seenURL := map[string]bool{}, map[string]bool{}
+	for _, pair := range strings.Split(spec, ",") {
+		name, origin, found := strings.Cut(strings.TrimSpace(pair), "=")
+		origin = strings.TrimSuffix(origin, "/")
+		u, err := url.Parse(origin)
+		if !found || name == "" || len(name) > 128 || strings.ContainsAny(name, " \r\t\n") || err != nil ||
+			(u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.Port() == "" ||
+			u.User != nil || u.Path != "" || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" ||
+			!loopback(u.Hostname()) && u.Scheme != "https" || seenID[name] || seenURL[strings.ToLower(origin)] {
+			return membership, nil, "", errors.New("expected distinct id=http[s]://host:port Raft members, HTTPS outside loopback")
+		}
+		seenID[name], seenURL[strings.ToLower(origin)] = true, true
+		membership.Servers = append(membership.Servers, raft.Server{Suffrage: raft.Voter, ID: raft.ServerID(name), Address: raft.ServerAddress(origin)})
+		if name == id {
+			local = origin
+		} else {
+			peers = append(peers, origin)
+		}
+	}
+	if local == "" || len(membership.Servers) < 3 || len(membership.Servers)%2 == 0 {
+		return membership, nil, "", errors.New("include the local -node-id in an odd group of at least three voters")
+	}
+	sort.Slice(membership.Servers, func(i, j int) bool { return membership.Servers[i].ID < membership.Servers[j].ID })
+	return membership, peers, local, nil
+}
+
+// OpenRaftServer uses a fixed voter set. Its log is the only source of
+// committed data. Legacy WAL replay and background replica repair stay off.
+func OpenRaftServer(spec, id, dir string, security SecurityConfig) (*CacheServer, error) {
+	config, peers, local, err := parseMembers(spec, id)
+	if err != nil {
+		return nil, err
+	}
+	if security.PeerToken == "" || dir == "" {
+		return nil, errors.New("Raft requires a shared peer token and a separate -raft-dir per voter")
+	}
+	if strings.HasPrefix(local, "https://") != (security.TLSCertFile != "") {
+		return nil, errors.New("local Raft origin must match the HTTP listener TLS settings")
+	}
+	if err = os.MkdirAll(dir, 0700); err != nil {
+		return nil, err
+	}
+	cs := newCacheServer(peers, id)
+	g := &raftGroup{id: id, state: &committedCache{cache: cs.cache, items: make(map[string]record)}}
+	cs.raft = g
+	opened := false
+	defer func() {
+		if !opened {
+			cs.Close()
+		}
+	}()
+	if err = cs.configureSecurity(security); err != nil {
+		return nil, err
+	}
+	g.store, err = bolt.New(bolt.Options{Path: filepath.Join(dir, "raft.db"), BoltOptions: &bbolt.Options{Timeout: 300 * time.Millisecond}})
+	if err != nil {
+		return nil, fmt.Errorf("opening raft.db: %w", err)
+	}
+	snaps, err := raft.NewFileSnapshotStore(dir, 2, os.Stderr)
+	if err != nil {
+		return nil, err
+	}
+	existing, err := raft.HasExistingState(g.store, g.store, snaps)
+	if err != nil {
+		return nil, err
+	}
+	members, _ := json.Marshal(config.Servers)
+	groupID := fmt.Sprintf("%x", sha256.Sum256(members))
+	identity := []byte(groupID + "/" + id)
+	key := []byte("cache.voter.v1")
+	saved, err := g.store.Get(key)
+	if !existing && errors.Is(err, bolt.ErrKeyNotFound) {
+		if err = g.store.Set(key, identity); err != nil {
+			return nil, err
+		}
+	} else if err != nil || !bytes.Equal(saved, identity) {
+		return nil, errors.New("raft.db belongs to a different node or membership")
+	}
+	g.stream = newRaftStream(local, groupID, cs.writeClient.Transport.(*peerTransport))
+	g.net = raft.NewNetworkTransport(g.stream, 3, 3*time.Second, os.Stderr)
+	cfg := raft.DefaultConfig()
+	cfg.LocalID = raft.ServerID(id)
+	cfg.LogLevel = "WARN"
+	cfg.SnapshotThreshold = 256
+	cfg.SnapshotInterval = 20 * time.Second
+	cfg.TrailingLogs = 64
+	// Bootstrapping the same static configuration on each brand new voter
+	// allows all of them to start in any order. Never re-bootstrap a restart.
+	if !existing {
+		if err = raft.BootstrapCluster(cfg, g.store, g.store, snaps, g.net, config); err != nil {
+			return nil, err
+		}
+	}
+	g.node, err = raft.NewRaft(cfg, g.state, g.store, g.store, snaps, g.net)
+	if err != nil {
+		return nil, err
+	}
+	opened = true
+	return cs, nil
+}
+
+func (g *raftGroup) close() {
+	if g.net != nil {
+		g.net.Close()
+	}
+	if g.node != nil {
+		g.node.Shutdown().Error()
+	}
+	if g.store != nil {
+		g.store.Close()
+	}
+}
+
+func (g *raftGroup) status() map[string]any {
+	_, leader := g.node.LeaderWithID()
+	return map[string]any{"id": g.id, "mode": "raft", "state": g.node.State().String(), "leader": leader,
+		"term": g.node.CurrentTerm(), "commit_index": g.node.CommitIndex(), "applied_index": g.node.AppliedIndex()}
+}
+
+func (g *raftGroup) serveStatus(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(g.status())
+}
+
+// VerifyLeader contacts a majority even when there are no writes. The
+// term check prevents a request straddling two leaderships from succeeding.
+func (g *raftGroup) verify(ctx context.Context) (uint64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	term := g.node.CurrentTerm()
+	if g.node.State() != raft.Leader {
+		return 0, errRaftUnavailable
+	}
+	if term != g.readyTerm {
+		if g.node.Barrier(2*time.Second).Error() != nil {
+			return 0, errRaftUnavailable
+		}
+		g.readyTerm = term
+	}
+	if g.node.VerifyLeader().Error() != nil || g.node.CurrentTerm() != term || g.node.State() != raft.Leader {
+		return 0, errRaftUnavailable
+	}
+	return term, ctx.Err()
+}
+
+func (g *raftGroup) read(ctx context.Context, key string) (record, bool, error) {
+	g.gate.Lock()
+	defer g.gate.Unlock()
+	if _, err := g.verify(ctx); err != nil {
+		return record{}, false, err
+	}
+	value, ok := g.state.get(key, true)
+	return value, ok, nil
+}
+
+func (g *raftGroup) change(ctx context.Context, key string, mutate mutation) (record, bool, error) {
+	g.gate.Lock()
+	defer g.gate.Unlock()
+	term, err := g.verify(ctx)
+	if err != nil {
+		return record{}, false, err
+	}
+	previous, exists := g.state.get(key, false)
+	next, write, err := mutate(previous, exists)
+	if err != nil || !write {
+		return record{}, exists, err
+	}
+	next.Key = []byte(key)
+	next.Version = version{Tick: time.Now().UnixNano(), Origin: g.id}
+	if !next.valid() {
+		return record{}, exists, errors.New("invalid Raft record")
+	}
+	data, err := json.Marshal(proposal{Term: term, Record: next})
+	if err != nil {
+		return record{}, exists, err
+	}
+	if ctx.Err() != nil {
+		return record{}, exists, ctx.Err()
+	}
+	f := g.node.Apply(data, 2*time.Second)
+	if f.Error() != nil {
+		g.readyTerm = 0
+		return record{}, exists, errRaftUnavailable
+	}
+	if e, ok := f.Response().(error); ok {
+		return record{}, exists, e
+	}
+	return next, exists, nil
+}
+
+// Apply receives immutable post-images. Counters and conditions are
+// evaluated once on the leader, never re-evaluated on replay.
+type proposal struct {
+	Term   uint64
+	Record record
+}
+
+type committedCache struct {
+	cache *Cache
+	items map[string]record // protected by cache.mu, byte slices immutable
+}
+
+func (s *committedCache) get(key string, touch bool) (record, bool) {
+	c := s.cache
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	r, ok := s.items[key]
+	ok = ok && !r.dead()
+	if touch {
+		c.stats.Gets++
+		if ok {
+			c.stats.Hits++
+		} else {
+			c.stats.Misses++
+		}
+	}
+	if !ok {
+		return record{}, false
+	}
+	r.Value = bytes.Clone(r.Value)
+	return r, true
+}
+
+func weight(r record) int64 { return int64(len(r.Key) + len(r.Value)) }
+func (s *committedCache) Apply(log *raft.Log) interface{} {
+	var command proposal
+	if err := json.Unmarshal(log.Data, &command); err != nil || !command.Record.valid() {
+		// Serving a partially applied state would silently lose acknowledged writes.
+		panic("invalid committed cache entry")
+	}
+	if command.Term != log.Term {
+		return errRaftUnavailable
+	}
+	r := command.Record
+	c := s.cache
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	key := string(r.Key)
+	defer func() { c.stats.CurrentItems = int64(len(s.items)) }()
+	if r.Deleted {
+		c.currentSize -= weight(s.items[key])
+		delete(s.items, key)
+		c.stats.Deletes++
+		return nil
+	}
+	fits := func() bool {
+		old, found := s.items[key]
+		return (found || len(s.items) < c.maxItems) && c.currentSize-weight(old)+weight(r) <= c.maxSize
+	}
+	if !fits() {
+		// All replicas use the leader's timestamp, never local access order,
+		// process memory pressure or a follower's wall clock for eviction.
+		for k, v := range s.items {
+			if v.ExpiresAt != 0 && v.ExpiresAt <= r.Version.Tick {
+				c.currentSize -= weight(v)
+				delete(s.items, k)
+				c.stats.Expired++
+			}
+		}
+		if !fits() {
+			return errRaftCapacity
+		}
+	}
+	c.currentSize += weight(r) - weight(s.items[key])
+	s.items[key] = r
+	c.stats.Sets++
+	return nil
+}
+
+type cacheSnapshot []record
+
+func (s *committedCache) Snapshot() (raft.FSMSnapshot, error) {
+	s.cache.mu.RLock()
+	defer s.cache.mu.RUnlock()
+	snap := make(cacheSnapshot, 0, len(s.items))
+	for _, v := range s.items {
+		snap = append(snap, v)
+	}
+	return snap, nil
+}
+
+func (snap cacheSnapshot) Persist(sink raft.SnapshotSink) error {
+	enc := json.NewEncoder(sink)
+	if err := enc.Encode(len(snap)); err != nil {
+		sink.Cancel()
+		return err
+	}
+	for _, r := range snap {
+		if err := enc.Encode(r); err != nil {
+			sink.Cancel()
+			return err
+		}
+	}
+	return sink.Close()
+}
+func (cacheSnapshot) Release() {}
+
+func (s *committedCache) Restore(input io.ReadCloser) error {
+	defer input.Close()
+	c := s.cache
+	dec := json.NewDecoder(input)
+	var n int
+	if err := dec.Decode(&n); err != nil || n < 0 || n > c.maxItems {
+		return errors.New("invalid snapshot length")
+	}
+	next := make(map[string]record, n)
+	var size int64
+	for range n {
+		var r record
+		if err := dec.Decode(&r); err != nil || !r.valid() || r.Deleted {
+			return errors.New("invalid snapshot entry")
+		}
+		if _, exists := next[string(r.Key)]; exists {
+			return errors.New("duplicate snapshot key")
+		}
+		size += weight(r)
+		if size > c.maxSize {
+			return errRaftCapacity
+		}
+		next[string(r.Key)] = r
+	}
+	if dec.Decode(new(any)) != io.EOF {
+		return errors.New("trailing snapshot data")
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	s.items = next
+	c.currentSize = size
+	c.stats.CurrentItems = int64(n)
+	return nil
+}

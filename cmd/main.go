@@ -48,6 +48,8 @@ func main() {
 	keyFile := flag.String("tls-key", "", "Server private key for HTTP and RESP")
 	caFile := flag.String("tls-ca", "", "PEM roots for verifying HTTPS peer certificates")
 	compactBytes := flag.Int64("wal-compact-bytes", -1, "WAL compaction growth in bytes (default 10 MiB, 0 disables)")
+	raftMembers := flag.String("raft-members", "", "Fixed id=http[s]://host:port voter list including this node, comma-separated")
+	raftDir := flag.String("raft-dir", "", "Private Raft state directory for this voter")
 	flag.Parse()
 
 	// Load configuration
@@ -136,7 +138,17 @@ func main() {
 			resp = tls.NewListener(resp, serverTLS)
 		}
 	}
-	cs, err := src.OpenCacheServerWithSecurity(peerList, config.Cluster.NodeID, config.Persistence, *repairInterval, config.Security)
+	var cs *src.CacheServer
+	if *raftMembers != "" || *raftDir != "" {
+		if config.Persistence.Enabled || len(peerList) != 1 || level == src.ALL || *raftMembers == "" {
+			log.Fatal("Raft requires -raft-members and -raft-dir and cannot be mixed with WAL, legacy peers or ALL")
+		}
+		level = src.QUORUM
+		*respConsistency = "RAFT"
+		cs, err = src.OpenRaftServer(*raftMembers, config.Cluster.NodeID, *raftDir, config.Security)
+	} else {
+		cs, err = src.OpenCacheServerWithSecurity(peerList, config.Cluster.NodeID, config.Persistence, *repairInterval, config.Security)
+	}
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -157,7 +169,11 @@ func main() {
 		go func() { defer close(respDone); serveDone <- cs.ServeRESP(ctx, resp, level) }()
 	}
 	go func() { serveDone <- server.Serve(listener) }()
-	log.Printf("Listening on %s with %d configured peers", listener.Addr(), len(peerList)-1)
+	if *raftMembers != "" {
+		log.Printf("Raft voter %s listening on %s", config.Cluster.NodeID, listener.Addr())
+	} else {
+		log.Printf("Listening on %s with %d configured peers", listener.Addr(), len(peerList)-1)
+	}
 	select {
 	case err := <-serveDone:
 		if err != nil && err != http.ErrServerClosed {

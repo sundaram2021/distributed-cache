@@ -71,6 +71,7 @@ const (
 )
 
 type CacheServer struct {
+	raft        *raftGroup
 	cache       *Cache
 	peers       []string
 	hash        *Hash
@@ -198,6 +199,12 @@ func ParseConsistencyLevel(raw string) (ConsistencyLevel, error) {
 }
 
 func (cs *CacheServer) handleSet(r *http.Request) (int, string) {
+	if r.Method != http.MethodPost {
+		return http.StatusMethodNotAllowed, "POST required"
+	}
+	if cs.raft != nil && r.Header.Get(replicationHeader) != "" {
+		return http.StatusBadRequest, "replication headers disabled in Raft mode"
+	}
 	if !cs.rateLimiter.Allow() {
 		return http.StatusTooManyRequests, "Rate limit exceeded"
 	}
@@ -247,7 +254,7 @@ func (cs *CacheServer) handleSet(r *http.Request) (int, string) {
 	}
 
 	// Forward at most once. A forwarded write still needs a coordinator.
-	if r.Header.Get(forwardedSetHeader) != "true" {
+	if cs.raft == nil && r.Header.Get(forwardedSetHeader) != "true" {
 		targets := cs.hash.GetNodes(req.Key, cs.config.Cluster.ReplicationFactor)
 		if len(targets) == 0 {
 			return http.StatusServiceUnavailable, "No available nodes"
@@ -281,6 +288,9 @@ func (cs *CacheServer) handleSet(r *http.Request) (int, string) {
 
 // The HTTP and RESP front ends share the same durable write and fanout.
 func (cs *CacheServer) coordinate(ctx context.Context, key string, mutate mutation, level ConsistencyLevel) (record, bool, error) {
+	if cs.raft != nil {
+		return cs.raft.change(ctx, key, mutate)
+	}
 	lock := &cs.writers[cs.hash.hash(key)%uint32(len(cs.writers))]
 	lock.Lock()
 	defer lock.Unlock()
@@ -417,6 +427,11 @@ func (cs *CacheServer) GetHandler(w http.ResponseWriter, r *http.Request) {
 		level = ONE
 	}
 	value, _, ok, err := cs.Read(r.Context(), key, level)
+	if errors.Is(err, errWrongType) {
+		status = http.StatusConflict
+		http.Error(w, "Use RESP to read collection values", status)
+		return
+	}
 	if err != nil {
 		status = 503
 		http.Error(w, err.Error(), status)
@@ -483,6 +498,10 @@ func (cs *CacheServer) HealthHandler(w http.ResponseWriter, r *http.Request) {
 		"timestamp": time.Now().Unix(),
 		"stats":     stats,
 		"nodes":     cs.hash.GetHealthyNodeCount(),
+	}
+	if cs.raft != nil {
+		health["raft"] = cs.raft.status()
+		health["nodes"] = len(cs.peers)
 	}
 	if pm := cs.cache.persistenceManager; pm != nil {
 		pm.mu.Lock()

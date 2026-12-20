@@ -25,7 +25,10 @@ func (v version) compare(other version) int {
 	return cmp.Compare(v.Origin, other.Origin)
 }
 
+var errWrongType = errors.New("WRONGTYPE Operation against a key holding the wrong kind of value")
+
 type metadata struct {
+	Kind      string `json:",omitempty"` // Empty for strings, including existing WAL entries.
 	Version   version
 	ExpiresAt int64 // absolute Unix nanoseconds, zero for persistent keys
 	Deleted   bool
@@ -40,6 +43,11 @@ type record struct {
 }
 
 func (r record) valid() bool {
+	switch r.Kind {
+	case "", "hash", "set", "list", "zset":
+	default:
+		return false
+	}
 	return r.Version.Tick > 0 && r.Version.Tick < math.MaxInt64 &&
 		len(r.Version.Origin) <= 1024 && len(r.Key) <= maxKeyBytes &&
 		len(r.Value) <= maxValueBytes && (!r.Deleted || len(r.Value) == 0)

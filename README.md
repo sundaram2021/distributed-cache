@@ -1,12 +1,36 @@
 # Distributed Cache
 
-Write a key over HTTP, read it from a Redis client, and restart the process without resetting its expiry. Choose how many replicas must reply to a read or acknowledge a write. Returning nodes catch up on values, expirations and deletes.
+A Go cache with an HTTP API, Redis-compatible clients and two ways to replicate data. Write a key through a follower, kill the leader and read the same key from the surviving majority. The browser demo starts three real processes on your machine.
 
-**Experimental.** The quick start uses loopback without credentials. For private deployments, configure [authentication and TLS](#authentication-and-tls) on every node. Give each node its own WAL directory, a unique ID and the same server build.
+[Run the demo](#watch-a-leader-fail) · [Operate a Raft cluster](RAFT.md) · [Redis collections](STRUCTURES.md) · [Authentication and TLS](#authentication-and-tls) · [Tests](#inspect-and-test)
+
+## Watch a leader fail
+
+Use Go 1.24.3 or newer. From the repository root, run
+
+```sh
+go run ./cmd/demo
+```
+
+Open [Raft Lab](http://127.0.0.1:7070) and wait for all three nodes to agree on a leader. Click **Test failover**. The demo writes through a follower, kills the leader, waits for the election, checks the saved value and restarts the stopped voter. Watch its applied index catch up.
+
+For manual control, write a value in **Key inspector**, click **Stop leader**, then read it back after the election. Click a RESP port to copy a `redis-cli` command for that node. Try `INCR visits` or the [leaderboard example](STRUCTURES.md#a-five-minute-demo). The HTTP inspector reads strings.
+
+The demo uses temporary directories, loopback listeners and a generated peer token. It requires no external database or client password. Ctrl+C stops the children and clears the disposable cluster. Use `go run ./cmd/demo -port 0` to choose an available port.
+
+## Pick the consistency model
+
+| Mode | Behavior | Tradeoff |
+| --- | --- | --- |
+| [Raft](RAFT.md) | A leader orders single-key mutations. Any voter can receive requests. Reads check majority contact. | A three-voter group tolerates one outage. A minority refuses data operations. |
+| [Replica mode](#watch-a-replica-catch-up) | Choose `ONE`, `QUORUM` or `ALL` per request. Replicas compare versions and repair missed updates. | A node can keep serving local reads during an outage. Concurrent coordinators can overwrite one another. |
+| [Standalone](#try-both-protocols) | One server with an optional checksummed write-ahead log. | Easy to run locally, without failover. |
+
+Use `-raft-members` and `-raft-dir` for Raft, or `-peers` and `-wal-dir` for replica mode. Keep their storage separate. The examples below use loopback. Set distinct client and peer credentials and enable TLS before connecting across a private network. This is an experimental implementation with fixed membership.
 
 ## Try both protocols
 
-Use Go 1.24.3 or newer. The server only needs the Go standard library.
+Build the server and start it with a local log directory.
 
 ```sh
 go build -o cache-server ./cmd
@@ -73,9 +97,9 @@ curl -i -H 'X-Consistency-Level: ONE' 'http://127.0.0.1:18082/get?key=old'
 
 Expect the new value and a 404 for the deleted key. The second result verifies that C removed the copy it recovered from its local log.
 
-## Read and write consistency
+## Replica read and write consistency
 
-Set `X-Consistency-Level` per HTTP operation or `-resp-consistency` per RESP listener. Both default to `ONE`.
+In replica mode, set `X-Consistency-Level` per HTTP operation or `-resp-consistency` per RESP listener. Both default to `ONE`.
 
 ```sh
 curl -i -H 'X-Consistency-Level: QUORUM' 'http://127.0.0.1:18080/get?key=new'
@@ -96,7 +120,7 @@ The table assumes three configured nodes, a reachable coordinator, a present key
 
 **A failed write can leave copies behind.** HTTP 503 or a RESP write error means the requested result could not be confirmed. A partial write may spread during repair. Retrying a counter increment after a timeout can increment twice.
 
-## Storage and repair
+## Replica storage and repair
 
 - **Recovery** · `-wal-dir` enables a per-node `cache.wal`. Each accepted mutation writes a checksummed frame and calls `fsync` before becoming visible locally. Restart replays revisions and absolute expiries. A truncated final frame is discarded. Damaged complete frames and unknown formats stop startup. The older experimental gob format cannot be opened.
 - **Repair** · Every five seconds, peers compare keys and revisions in batches of 64. Only stale or missing records need a value transfer. Later revisions win. A node advances its timestamp past observed versions and breaks ties by node ID. Time synchronization matters. Use unique stable IDs. Set `-repair-interval 0` to disable periodic repair.
@@ -129,7 +153,7 @@ For a cluster, list each remote origin once in `-peers`. Use `https://` addresse
 
 ## Redis client compatibility
 
-Connect a Redis client to the address in `-resp`. Use database 0 and disable transaction wrapping for pipelines. The listener accepts arrays of bulk strings, binary keys and values, pipelined commands and RESP2 or RESP3 replies. With authentication enabled, each connection must authenticate before reading or writing. Use the default user and the **client** token.
+Try the [45 collection commands](STRUCTURES.md#command-reference) for hashes, lists, sets and sorted sets. Connect a Redis client to the address in `-resp`. Use database 0 and disable transaction wrapping for pipelines. The listener accepts arrays of bulk strings, binary keys and values, pipelined commands and RESP2 or RESP3 replies. With authentication enabled, each connection must authenticate before reading or writing. Use the default user and the **client** token.
 
 | Group | Supported commands |
 | --- | --- |
@@ -148,13 +172,13 @@ redis-cli -p 16379 GETRANGE theme 0 -1
 redis-cli -p 16379 TTL theme
 ```
 
-`-resp-consistency` controls reads and writes. Conditional operations and counters refresh from replicas at `QUORUM` or `ALL` before updating the local copy. They serialize on one coordinator. Concurrent writers on separate nodes can still race. Multi-key operations process keys individually. `UNLINK` is a synchronous alias of `DEL`. An unavailable read threshold returns `TRYAGAIN`.
+In replica mode, `-resp-consistency` controls reads and writes. Conditional operations and counters refresh from replicas at `QUORUM` or `ALL` before updating the local copy. They serialize on one coordinator. Concurrent writers on separate nodes can still race. Multi-key operations process keys individually. `UNLINK` is a synchronous alias of `DEL`. An unavailable read threshold returns `TRYAGAIN`.
 
-Limits are 64 KiB per key, 8 MiB per value, 128 arguments and 128 RESP connections. This server implements Redis string operations. Other data structures, transactions, pub/sub, scripting and Redis Cluster routing are outside its scope.
+Limits are 64 KiB per key, 8 MiB per value, 128 arguments and 128 RESP connections. Aggregate `MGET` value bytes are limited to 32 MiB minus 4 KiB for framing. The supported subset includes strings, hashes, sets, lists and sorted sets. Transactions, pub/sub, scripting and Redis Cluster routing are outside its scope.
 
 ## Inspect and test
 
-`GET /health`, `/stats`, `/metrics`, `/metrics/json` and `/cluster/status` expose process and membership information. With persistence enabled, `/health` also shows WAL bytes, compactions since startup and the next threshold. The experimental election state does not order writes.
+`GET /health`, `/stats`, `/metrics`, `/metrics/json` and `/cluster/status` expose process and membership information. With persistence enabled, `/health` also shows WAL bytes, compactions since startup and the next threshold. In Raft mode, `/cluster/status` reports the active leader, term, commit index and applied index. The separate replica-mode election status is advisory.
 
 ```sh
 go test -race ./...
@@ -162,4 +186,6 @@ go vet ./...
 go run ./cmd/benchmark -url http://127.0.0.1:18080 -c 10 -d 10s
 ```
 
-Use disposable data for the benchmark. The [quorum and transport tests](src/quorum_test.go), [acknowledgement tests](src/server_test.go), [recovery and repair tests](src/recovery_test.go) and [TCP tests](src/resp_test.go) and [string and authentication tests](src/strings_test.go) cover failures, stale replicas, concurrent increments, binary data and malformed requests.
+Use disposable data for the benchmark. The [Raft tests](src/raft_test.go) cover concurrent increments, snapshot recovery, membership checks and loss of quorum. The [demo tests](cmd/demo/main_test.go) launch independent binaries. The [collection tests](src/structures_test.go) cover binary data, expiry, type errors and persistent replicas.
+
+For replica mode, see [quorum and transport](src/quorum_test.go), [write acknowledgements](src/server_test.go), [recovery and repair](src/recovery_test.go), [RESP framing](src/resp_test.go) and [strings and authentication](src/strings_test.go).

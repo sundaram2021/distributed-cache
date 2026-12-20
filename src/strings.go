@@ -165,6 +165,9 @@ func (s *respSession) set(a []string) {
 	var old []byte
 	r, existed, ok := s.change(key, func(prev record, exists bool) (record, bool, error) {
 		if exists {
+			if get && prev.Kind != "" {
+				return record{}, false, errWrongType
+			}
 			old = prev.Value
 			if keep {
 				expires = prev.ExpiresAt
@@ -199,13 +202,14 @@ func (s *respSession) ttl(cmd string, a []string) {
 		s.line(syntax)
 		return
 	}
-	_, exp, found, err := s.cs.Read(s.ctx, a[1], s.level)
+	r, found, err := s.cs.readRecord(s.ctx, a[1], s.level)
+	exp := time.Unix(0, r.ExpiresAt)
 	switch {
 	case err != nil:
 		s.line(readFailure)
 	case !found:
 		s.integer(-2)
-	case exp.IsZero():
+	case r.ExpiresAt == 0:
 		s.integer(-1)
 	case cmd == "EXPIRETIME":
 		s.integer(exp.Unix())
@@ -308,6 +312,9 @@ func (s *respSession) readChange(cmd string, a []string) {
 		if !exists {
 			return record{}, false, nil
 		}
+		if cur.Kind != "" {
+			return record{}, false, errWrongType
+		}
 		old = cur.Value
 		if cmd == "GETDEL" || (stamp != 0 && stamp <= time.Now().UnixNano()) {
 			return deleteValue(cur, true)
@@ -341,15 +348,22 @@ func (s *respSession) inspectString(cmd string, a []string) {
 			return
 		}
 	}
-	value, _, found, err := s.cs.Read(s.ctx, a[1], s.level)
+	r, found, err := s.cs.readRecord(s.ctx, a[1], s.level)
 	if err != nil {
 		s.line(readFailure)
 		return
 	}
+	if found && r.Kind != "" && cmd != "TYPE" {
+		s.line("-" + errWrongType.Error())
+		return
+	}
+	value := r.Value
 	n := int64(len(value))
 	switch cmd {
 	case "TYPE":
-		if found {
+		if found && r.Kind != "" {
+			s.line("+" + r.Kind)
+		} else if found {
 			s.line("+string")
 		} else {
 			s.line("+none")
@@ -403,6 +417,9 @@ func (s *respSession) writeRange(cmd string, a []string) {
 	_, _, ok := s.change(a[1], func(cur record, exists bool) (record, bool, error) {
 		if !exists {
 			cur = record{}
+		}
+		if cur.Kind != "" {
+			return record{}, false, errWrongType
 		}
 		size = len(cur.Value)
 		if cmd == "APPEND" {

@@ -74,6 +74,9 @@ func (cs *CacheServer) start(interval time.Duration) {
 func (cs *CacheServer) Close() {
 	cs.closeOnce.Do(func() {
 		cs.cancel()
+		if cs.raft != nil {
+			cs.raft.close()
+		}
 		cs.cluster.Stop()
 		cs.background.Wait()
 		cs.writeClient.CloseIdleConnections()

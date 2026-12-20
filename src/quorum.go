@@ -92,17 +92,35 @@ func newer(a, b readSample) bool {
 // absence records. A minority outage never lowers the configured threshold.
 // An empty expiry denotes a persistent value.
 func (cs *CacheServer) Read(ctx context.Context, key string, level ConsistencyLevel) ([]byte, time.Time, bool, error) {
+	r, ok, err := cs.readRecord(ctx, key, level)
+	if err != nil || !ok {
+		return nil, time.Time{}, false, err
+	}
+	if r.Kind != "" {
+		return nil, time.Time{}, false, errWrongType
+	}
+	var expiry time.Time
+	if r.ExpiresAt != 0 {
+		expiry = time.Unix(0, r.ExpiresAt)
+	}
+	return r.Value, expiry, true, nil
+}
+
+func (cs *CacheServer) readRecord(ctx context.Context, key string, level ConsistencyLevel) (record, bool, error) {
 	if len(key) > maxKeyBytes || level < ONE || level > ALL {
-		return nil, time.Time{}, false, errors.New("invalid read")
+		return record{}, false, errors.New("invalid read")
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, time.Time{}, false, err
+		return record{}, false, err
+	}
+	if cs.raft != nil {
+		return cs.raft.read(ctx, key)
 	}
 	best := cs.sample(key, true)
 	if level != ONE && len(cs.peers) > 1 {
 		responses, err := cs.readVotes(ctx, key, level, best)
 		if err != nil {
-			return nil, time.Time{}, false, err
+			return record{}, false, err
 		}
 		for _, s := range responses {
 			if newer(s, best) {
@@ -116,26 +134,22 @@ func (cs *CacheServer) Read(ctx context.Context, key string, level ConsistencyLe
 				best = cs.sample(key, false)
 			} else if err != nil {
 				// Conditional commands must not continue on stale local state.
-				return nil, time.Time{}, false, err
+				return record{}, false, err
 			}
 		}
 		// An eviction can lose the bytes of the newest revision. Never
 		// return an older value or claim the missing bytes are a tombstone.
 		if best.Entry.Version.Tick != 0 && !best.Present && !best.Entry.dead() {
-			return nil, time.Time{}, false, errors.New("newest value unavailable")
+			return record{}, false, errors.New("newest value unavailable")
 		}
 		if best.Entry.Version.Tick != 0 {
 			cs.repairRead(ctx, best, responses)
 		}
 	}
 	if !best.Present || best.Entry.dead() {
-		return nil, time.Time{}, false, nil
+		return record{}, false, nil
 	}
-	var expiry time.Time
-	if best.Entry.ExpiresAt != 0 {
-		expiry = time.Unix(0, best.Entry.ExpiresAt)
-	}
-	return best.Entry.Value, expiry, true, nil
+	return best.Entry, true, nil
 }
 
 func (cs *CacheServer) readVotes(ctx context.Context, key string, level ConsistencyLevel, local readSample) (map[string]readSample, error) {

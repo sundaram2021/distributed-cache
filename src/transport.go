@@ -161,13 +161,22 @@ func (cs *CacheServer) Handler() http.Handler {
 			handler(w, r)
 		})
 	}
-	register("/set", false, cs.SetHandler)
-	register("/get", false, cs.GetHandler)
-	register("/delete", false, cs.DeleteHandler)
+	for path, handler := range map[string]http.HandlerFunc{"/set": cs.SetHandler, "/get": cs.GetHandler, "/delete": cs.DeleteHandler} {
+		register(path, false, cs.routeData(handler))
+		if cs.raft != nil {
+			register("/internal/leader"+path, true, cs.leaderOnly(handler))
+		}
+	}
 	register("/health", false, cs.HealthHandler)
 	register("/stats", false, cs.StatsHandler)
 	register("/metrics", false, cs.MetricsHandler)
 	register("/metrics/json", false, cs.DetailedMetricsHandler)
+	if cs.raft != nil {
+		register("/cluster/status", false, cs.raft.serveStatus)
+		register("/internal/raft", true, cs.raft.stream.upgrade)
+		register("/internal/leader/resp", true, cs.leaderOnly(cs.leaderRESP))
+		return mux
+	}
 	register("/cluster/status", false, cs.ClusterStatusHandler)
 	register("/cluster/vote", true, cs.ClusterVoteHandler)
 	register("/cluster/heartbeat", true, cs.ClusterHeartbeatHandler)

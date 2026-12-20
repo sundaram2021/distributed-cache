@@ -1,0 +1,12 @@
+# Local server binaries and the example data directories
+/cache-server
+/cache-server.exe
+/data/
+/wal/
+raft.db
+cache.wal
+cache.lock
+*.token
+*.key
+*.test
+coverage.out
