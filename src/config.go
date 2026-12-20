@@ -1,8 +1,11 @@
 package src
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
+	"path/filepath"
 	"time"
 )
 
@@ -37,6 +40,7 @@ type ServerConfig struct {
 }
 
 type CacheConfig struct {
+	VersionBudget        int64             `json:"version_budget_bytes"`
 	MaxSize              int64             `json:"max_size_bytes"`
 	MaxItems             int               `json:"max_items"`
 	DefaultTTL           time.Duration     `json:"default_ttl"`
@@ -59,13 +63,14 @@ type ClusterConfig struct {
 }
 
 type PersistenceConfig struct {
-	Enabled          bool          `json:"enabled"`
-	DataDir          string        `json:"data_dir"`
-	WALDir           string        `json:"wal_dir"`
-	SyncInterval     time.Duration `json:"sync_interval"`
-	CompactionSize   int64         `json:"compaction_size"`
-	SnapshotEnabled  bool          `json:"snapshot_enabled"`
-	SnapshotInterval time.Duration `json:"snapshot_interval"`
+	EncryptionKeyFile string        `json:"encryption_key_file,omitempty"`
+	Enabled           bool          `json:"enabled"`
+	DataDir           string        `json:"data_dir"`
+	WALDir            string        `json:"wal_dir"`
+	SyncInterval      time.Duration `json:"sync_interval"`
+	CompactionSize    int64         `json:"compaction_size"`
+	SnapshotEnabled   bool          `json:"snapshot_enabled"`
+	SnapshotInterval  time.Duration `json:"snapshot_interval"`
 }
 
 type SecurityConfig struct {
@@ -93,7 +98,7 @@ type MonitoringConfig struct {
 func DefaultConfig() *Config {
 	return &Config{
 		Server: ServerConfig{
-			Port:             ":8080",
+			Port:             "127.0.0.1:8080",
 			ReadTimeout:      30 * time.Second,
 			WriteTimeout:     30 * time.Second,
 			MaxHeaderBytes:   1 << 20, // 1MB
@@ -101,6 +106,7 @@ func DefaultConfig() *Config {
 			RateLimitRPS:     1000,
 		},
 		Cache: CacheConfig{
+			VersionBudget:        64 << 20,
 			MaxSize:              100 * 1024 * 1024, // 100MB
 			MaxItems:             10000,
 			DefaultTTL:           1 * time.Hour,
@@ -161,7 +167,12 @@ func LoadConfig(filename string) (*Config, error) {
 		return config, err
 	}
 
-	err = json.Unmarshal(data, config)
+	if !json.Valid(data) {
+		return config, errors.New("invalid JSON configuration")
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	err = dec.Decode(config)
 	if err != nil {
 		return config, err
 	}
@@ -176,5 +187,16 @@ func (c *Config) SaveConfig(filename string) error {
 		return err
 	}
 
-	return os.WriteFile(filename, data, 0644)
+	f, err := os.CreateTemp(filepath.Dir(filename), ".cache-config-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if _, err = f.Write(data); err == nil {
+		err = f.Sync()
+	}
+	if err = errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+	return os.Rename(f.Name(), filename)
 }

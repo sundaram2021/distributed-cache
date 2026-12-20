@@ -1,6 +1,7 @@
 package src
 
 import (
+	"crypto/cipher"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -25,6 +26,7 @@ type WALEntry struct {
 }
 
 const walMagic = "DCACHE-1\n"
+const encryptedMagic = "DCACHE-2\n"
 const maxFrame = 12 << 20
 
 type PersistenceManager struct {
@@ -35,14 +37,29 @@ type PersistenceManager struct {
 	compactions uint64
 	config      PersistenceConfig
 	failed      error
+	aead        cipher.AEAD
 }
 
 func NewPersistenceManager(cfg *PersistenceConfig) (*PersistenceManager, error) {
+	if cfg != nil && !cfg.Enabled && cfg.EncryptionKeyFile != "" {
+		return nil, errors.New("encryption requires an enabled WAL")
+	}
 	if cfg == nil || !cfg.Enabled {
 		return nil, nil
 	}
 	if cfg.WALDir == "" {
 		return nil, errors.New("WAL directory is required")
+	}
+	var aead cipher.AEAD
+	if cfg.EncryptionKeyFile != "" {
+		raw, err := os.ReadFile(cfg.EncryptionKeyFile)
+		if err != nil {
+			return nil, err
+		}
+		aead, err = newAEAD(string(raw))
+		if err != nil {
+			return nil, err
+		}
 	}
 	if err := os.MkdirAll(cfg.WALDir, 0700); err != nil {
 		return nil, err
@@ -65,8 +82,8 @@ func NewPersistenceManager(cfg *PersistenceConfig) (*PersistenceManager, error) 
 		lock.Close()
 		return nil, err
 	}
-	pm := &PersistenceManager{walFile: f, config: *cfg, lock: lock, compactAt: cfg.CompactionSize}
-	if err := initializeLog(f); err != nil {
+	pm := &PersistenceManager{walFile: f, aead: aead, config: *cfg, lock: lock, compactAt: cfg.CompactionSize}
+	if err := pm.initializeLog(f); err != nil {
 		pm.Close()
 		return nil, err
 	}
@@ -77,33 +94,67 @@ func NewPersistenceManager(cfg *PersistenceConfig) (*PersistenceManager, error) 
 	return pm, nil
 }
 
-func initializeLog(f *os.File) error {
+func (pm *PersistenceManager) startOffset() int64 {
+	size := len(walMagic)
+	if pm.aead != nil {
+		size += pm.aead.Overhead()
+	}
+	return int64(size)
+}
+
+// An authenticated empty payload verifies the key even on an empty log.
+// Never silently adopt an existing plaintext file when encryption is requested.
+func (pm *PersistenceManager) initializeLog(f *os.File) error {
 	info, err := f.Stat()
 	if err != nil {
 		return err
 	}
+	magic := walMagic
+	if pm.aead != nil {
+		magic = encryptedMagic
+	}
+	header := []byte(magic)
 	if info.Size() == 0 {
-		if _, err := io.WriteString(f, walMagic); err != nil {
+		if pm.aead != nil {
+			header = append(header, pm.aead.Seal(nil, nil, nil, []byte(magic))...)
+		}
+		if _, err = f.Write(header); err != nil {
 			return err
 		}
 		return f.Sync()
 	}
-	b := make([]byte, len(walMagic))
-	if _, err := f.ReadAt(b, 0); err != nil || string(b) != walMagic {
-		return errors.New("unrecognized WAL format, refusing to overwrite")
+	b := make([]byte, pm.startOffset())
+	if _, err := f.ReadAt(b, 0); err != nil || string(b[:len(magic)]) != magic {
+		return errors.New("unknown WAL format or encryption mode mismatch, refusing to overwrite")
+	}
+	if pm.aead != nil {
+		if _, err := pm.aead.Open(nil, nil, b[len(magic):], header); err != nil {
+			return errors.New("cannot authenticate WAL header, check the encryption key")
+		}
 	}
 	return nil
 }
 
-// Each frame carries the length, its complement, and a CRC32 of the JSON
-// payload. A corrupt length cannot disguise a damaged frame as a torn tail.
-func writeFrame(w io.Writer, r record) error {
+func frameContext(offset int64) []byte {
+	return binary.BigEndian.AppendUint64([]byte(encryptedMagic), uint64(offset))
+}
+
+// The CRC covers the stored bytes. Encrypted frames also authenticate their
+// position. The log mutex serializes appends and compaction.
+func (pm *PersistenceManager) writeFrame(w *os.File, r record) error {
 	if !r.valid() {
 		return errors.New("invalid WAL record")
 	}
 	data, err := json.Marshal(r)
 	if err != nil {
 		return err
+	}
+	if pm.aead != nil {
+		offset, err := w.Seek(0, io.SeekEnd)
+		if err != nil {
+			return err
+		}
+		data = pm.aead.Seal(nil, nil, data, frameContext(offset))
 	}
 	if len(data) > maxFrame {
 		return errors.New("WAL frame too large")
@@ -145,7 +196,7 @@ func (pm *PersistenceManager) append(r record) error {
 			}
 		}
 	}
-	if err := writeFrame(pm.walFile, r); err != nil {
+	if err := pm.writeFrame(pm.walFile, r); err != nil {
 		pm.failed = err
 	} else {
 		pm.failed = pm.walFile.Sync()
@@ -193,7 +244,7 @@ func (pm *PersistenceManager) scan(visit func(record) error) error {
 	if f == nil {
 		return os.ErrClosed
 	}
-	offset := int64(len(walMagic))
+	offset := pm.startOffset()
 	if _, err := f.Seek(offset, io.SeekStart); err != nil {
 		return err
 	}
@@ -222,6 +273,12 @@ func (pm *PersistenceManager) scan(visit func(record) error) error {
 		}
 		if crc32.ChecksumIEEE(data) != binary.BigEndian.Uint32(header[8:]) {
 			return fmt.Errorf("WAL checksum mismatch at %d", offset)
+		}
+		if pm.aead != nil {
+			data, err = pm.aead.Open(nil, nil, data, frameContext(offset))
+			if err != nil {
+				return fmt.Errorf("WAL authentication failed at %d", offset)
+			}
 		}
 		var r record
 		if err = json.Unmarshal(data, &r); err != nil || !r.valid() {
@@ -286,7 +343,7 @@ func (pm *PersistenceManager) CreateSnapshot(c *Cache) error {
 		return err
 	}
 	defer f.Close()
-	if err := initializeLog(f); err != nil {
+	if err := pm.initializeLog(f); err != nil {
 		return err
 	}
 	c.mu.RLock()
@@ -294,7 +351,7 @@ func (pm *PersistenceManager) CreateSnapshot(c *Cache) error {
 	for key := range c.versions {
 		r, live := c.currentLocked(key)
 		if live || r.dead() {
-			if err := writeFrame(f, r); err != nil {
+			if err := pm.writeFrame(f, r); err != nil {
 				return err
 			}
 		}
@@ -346,7 +403,7 @@ func (pm *PersistenceManager) compactLocked() error {
 			os.Remove(name)
 		}
 	}()
-	if err := initializeLog(f); err != nil {
+	if err := pm.initializeLog(f); err != nil {
 		return err
 	}
 	seq = 0
@@ -359,7 +416,7 @@ func (pm *PersistenceManager) compactLocked() error {
 			r.Value = nil
 			r.Deleted = true
 		}
-		return writeFrame(f, r)
+		return pm.writeFrame(f, r)
 	}); err != nil {
 		return err
 	}

@@ -12,9 +12,12 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/hashicorp/raft"
@@ -26,12 +29,16 @@ var errRaftUnavailable = errors.New("raft leader or majority unavailable")
 var errRaftCapacity = errors.New("raft cache full")
 
 type raftGroup struct {
-	node   *raft.Raft
-	store  *bolt.BoltStore
-	net    *raft.NetworkTransport
-	stream *raftStream
-	id     string
-	state  *committedCache
+	node        *raft.Raft
+	store       *bolt.BoltStore
+	net         *raft.NetworkTransport
+	stream      *raftStream
+	id          string
+	snapshots   raft.SnapshotStore
+	adminToken  string
+	catalog     raft.Configuration
+	catalogHash string
+	state       *committedCache
 	// Only the leader runs mutations. A barrier at the start of each term
 	// commits an entry in this term and drains replay before serving clients.
 	gate      sync.Mutex
@@ -39,6 +46,12 @@ type raftGroup struct {
 }
 
 func parseMembers(spec, id string) (raft.Configuration, []string, string, error) {
+	return parseCatalog(spec, id, "")
+}
+
+// Bootstrap IDs determine the cluster identity. Additional origins only
+// authorize transport destinations. Their voting rights come from Raft.
+func parseCatalog(spec, id, bootstrap string) (raft.Configuration, []string, string, error) {
 	var membership raft.Configuration
 	var peers []string
 	var local string
@@ -47,11 +60,14 @@ func parseMembers(spec, id string) (raft.Configuration, []string, string, error)
 		name, origin, found := strings.Cut(strings.TrimSpace(pair), "=")
 		origin = strings.TrimSuffix(origin, "/")
 		u, err := url.Parse(origin)
-		if !found || name == "" || len(name) > 128 || strings.ContainsAny(name, " \r\t\n") || err != nil ||
+		if !found || !validServerID(name) || err != nil ||
 			(u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.Port() == "" ||
 			u.User != nil || u.Path != "" || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" ||
 			!loopback(u.Hostname()) && u.Scheme != "https" || seenID[name] || seenURL[strings.ToLower(origin)] {
 			return membership, nil, "", errors.New("expected distinct id=http[s]://host:port Raft members, HTTPS outside loopback")
+		}
+		if port, err := strconv.ParseUint(u.Port(), 10, 16); err != nil || port == 0 {
+			return membership, nil, "", errors.New("invalid Raft port")
 		}
 		seenID[name], seenURL[strings.ToLower(origin)] = true, true
 		membership.Servers = append(membership.Servers, raft.Server{Suffrage: raft.Voter, ID: raft.ServerID(name), Address: raft.ServerAddress(origin)})
@@ -61,22 +77,54 @@ func parseMembers(spec, id string) (raft.Configuration, []string, string, error)
 			peers = append(peers, origin)
 		}
 	}
-	if local == "" || len(membership.Servers) < 3 || len(membership.Servers)%2 == 0 {
+	if local == "" || len(membership.Servers) < 3 || (bootstrap == "" && len(membership.Servers)%2 == 0) {
 		return membership, nil, "", errors.New("include the local -node-id in an odd group of at least three voters")
 	}
 	sort.Slice(membership.Servers, func(i, j int) bool { return membership.Servers[i].ID < membership.Servers[j].ID })
 	return membership, peers, local, nil
 }
 
-// OpenRaftServer uses a fixed voter set. Its log is the only source of
-// committed data. Legacy WAL replay and background replica repair stay off.
+// IDs are also used as HTTP header values on internal requests.
+func validServerID(name string) bool {
+	return name != "" && len(name) <= 128 && strings.IndexFunc(name, func(r rune) bool {
+		return r < '!' || r > '~' || r == ',' || r == '='
+	}) < 0
+}
+
+func configHash(config raft.Configuration) string {
+	members, _ := json.Marshal(config.Servers)
+	return fmt.Sprintf("%x", sha256.Sum256(members))
+}
+
+// RaftOptions enables membership administration. The bootstrap group remains
+// the same for the lifetime of the cluster, including after replacements.
+type RaftOptions struct {
+	Bootstrap  string
+	AdminToken string
+}
+
+// OpenRaftServer starts an all-voter group with no administrative endpoints.
 func OpenRaftServer(spec, id, dir string, security SecurityConfig) (*CacheServer, error) {
-	config, peers, local, err := parseMembers(spec, id)
+	return OpenRaftServerWithOptions(spec, id, dir, security, RaftOptions{})
+}
+
+// OpenRaftServerWithOptions starts a node using only Raft for persistence and
+// replication. Nodes outside the initial group wait for an explicit join.
+func OpenRaftServerWithOptions(spec, id, dir string, security SecurityConfig, opts RaftOptions) (*CacheServer, error) {
+	catalog, peers, local, err := parseCatalog(spec, id, opts.Bootstrap)
+	if err != nil {
+		return nil, err
+	}
+	config, err := initialVoters(catalog, opts.Bootstrap)
 	if err != nil {
 		return nil, err
 	}
 	if security.PeerToken == "" || dir == "" {
 		return nil, errors.New("Raft requires a shared peer token and a separate -raft-dir per voter")
+	}
+	if t := opts.AdminToken; t != "" && (t == security.PeerToken || slices.Contains(security.AuthTokens, t) ||
+		strings.TrimSpace(t) != t || strings.ContainsAny(t, "\r\n")) {
+		return nil, errors.New("Raft administration requires a distinct single-line token")
 	}
 	if strings.HasPrefix(local, "https://") != (security.TLSCertFile != "") {
 		return nil, errors.New("local Raft origin must match the HTTP listener TLS settings")
@@ -85,7 +133,10 @@ func OpenRaftServer(spec, id, dir string, security SecurityConfig) (*CacheServer
 		return nil, err
 	}
 	cs := newCacheServer(peers, id)
-	g := &raftGroup{id: id, state: &committedCache{cache: cs.cache, items: make(map[string]record)}}
+	g := &raftGroup{
+		id: id, adminToken: opts.AdminToken, catalog: catalog, catalogHash: configHash(catalog),
+		state: &committedCache{cache: cs.cache, items: make(map[string]record)},
+	}
 	cs.raft = g
 	opened := false
 	defer func() {
@@ -108,8 +159,8 @@ func OpenRaftServer(spec, id, dir string, security SecurityConfig) (*CacheServer
 	if err != nil {
 		return nil, err
 	}
-	members, _ := json.Marshal(config.Servers)
-	groupID := fmt.Sprintf("%x", sha256.Sum256(members))
+	g.snapshots = snaps
+	groupID := configHash(config)
 	identity := []byte(groupID + "/" + id)
 	key := []byte("cache.voter.v1")
 	saved, err := g.store.Get(key)
@@ -120,6 +171,16 @@ func OpenRaftServer(spec, id, dir string, security SecurityConfig) (*CacheServer
 	} else if err != nil || !bytes.Equal(saved, identity) {
 		return nil, errors.New("raft.db belongs to a different node or membership")
 	}
+	// Older installations bound the address implicitly in the bootstrap hash.
+	addressKey := []byte("cache.address.v1")
+	savedAddress, err := g.store.Get(addressKey)
+	if errors.Is(err, bolt.ErrKeyNotFound) {
+		if err = g.store.Set(addressKey, []byte(local)); err != nil {
+			return nil, err
+		}
+	} else if err != nil || string(savedAddress) != local {
+		return nil, errors.New("raft.db belongs to a different origin")
+	}
 	g.stream = newRaftStream(local, groupID, cs.writeClient.Transport.(*peerTransport))
 	g.net = raft.NewNetworkTransport(g.stream, 3, 3*time.Second, os.Stderr)
 	cfg := raft.DefaultConfig()
@@ -128,9 +189,9 @@ func OpenRaftServer(spec, id, dir string, security SecurityConfig) (*CacheServer
 	cfg.SnapshotThreshold = 256
 	cfg.SnapshotInterval = 20 * time.Second
 	cfg.TrailingLogs = 64
-	// Bootstrapping the same static configuration on each brand new voter
-	// allows all of them to start in any order. Never re-bootstrap a restart.
-	if !existing {
+	// The original voters may start in any order. An empty joining node
+	// never bootstraps, even if it restarts before its first replication.
+	if _, seed := findServer(config, id); seed && !existing {
 		if err = raft.BootstrapCluster(cfg, g.store, g.store, snaps, g.net, config); err != nil {
 			return nil, err
 		}
@@ -138,6 +199,15 @@ func OpenRaftServer(spec, id, dir string, security SecurityConfig) (*CacheServer
 	g.node, err = raft.NewRaft(cfg, g.state, g.store, g.store, snaps, g.net)
 	if err != nil {
 		return nil, err
+	}
+	active := g.node.GetConfiguration()
+	if err = active.Error(); err != nil {
+		return nil, err
+	}
+	for _, member := range active.Configuration().Servers {
+		if allowed, ok := findServer(catalog, string(member.ID)); !ok || member.Address != allowed.Address {
+			return nil, errors.New("persisted Raft membership conflicts with -raft-members")
+		}
 	}
 	opened = true
 	return cs, nil
@@ -241,8 +311,9 @@ type proposal struct {
 }
 
 type committedCache struct {
-	cache *Cache
-	items map[string]record // protected by cache.mu, byte slices immutable
+	cache         *Cache
+	items         map[string]record // protected by cache.mu, byte slices immutable
+	configuration atomic.Pointer[committedMembership]
 }
 
 func (s *committedCache) get(key string, touch bool) (record, bool) {
@@ -369,6 +440,9 @@ func (s *committedCache) Restore(input io.ReadCloser) error {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	// A restore replaces the local configuration as well as the cache.
+	// Recover the configuration index from Raft snapshot metadata on demand.
+	s.configuration.Store(nil)
 	s.items = next
 	c.currentSize = size
 	c.stats.CurrentItems = int64(n)

@@ -28,11 +28,7 @@ func (cs *CacheServer) sample(key string, touch bool) readSample {
 		c.stats.Gets++
 		if ok {
 			c.stats.Hits++
-			e := c.items[key]
-			item := e.Value.(*entry).value
-			item.LastAccessed = time.Now()
-			item.AccessCount++
-			c.lruList.MoveToFront(e)
+			c.touch(c.items[key])
 		} else {
 			c.stats.Misses++
 			if e := c.items[key]; e != nil && r.dead() {

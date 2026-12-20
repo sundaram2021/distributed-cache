@@ -17,11 +17,22 @@ import (
 	"github.com/hashicorp/raft"
 )
 
-func TestRaftRecovery(t *testing.T) {
+type raftLab struct {
+	spec        string
+	cfg         SecurityConfig
+	dirs        []string
+	servers     []*CacheServer
+	start, stop func(int)
+	leader      func() int
+	call        func(int, string, string, string, string, int) string
+}
+
+func newRaftLab(t *testing.T, count int, options RaftOptions) raftLab {
+	t.Helper()
 	var dirs, origins, parts []string
-	servers := [3]*CacheServer{}
-	listeners := [3]net.Listener{}
-	handlers := [3]*http.Server{}
+	servers := make([]*CacheServer, count)
+	listeners := make([]net.Listener, count)
+	handlers := make([]*http.Server, count)
 	for i := range listeners {
 		l, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
@@ -42,7 +53,7 @@ func TestRaftRecovery(t *testing.T) {
 			}
 			listeners[i] = l
 		}
-		cs, err := OpenRaftServer(spec, fmt.Sprintf("n%d", i), dirs[i], cfg)
+		cs, err := OpenRaftServerWithOptions(spec, fmt.Sprintf("n%d", i), dirs[i], cfg, options)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -74,7 +85,7 @@ func TestRaftRecovery(t *testing.T) {
 				if cs != nil && cs.raft.node.State() == raft.Leader {
 					ready := true
 					for _, other := range servers {
-						if other != nil {
+						if other != nil && other.raft.isVoter(other.raft.id) {
 							_, known := other.raft.node.LeaderWithID()
 							ready = ready && string(known) == cs.raft.id
 						}
@@ -95,7 +106,11 @@ func TestRaftRecovery(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		req.Header.Set("X-API-Key", token)
+		if path == "/admin/raft/members" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		} else {
+			req.Header.Set("X-API-Key", token)
+		}
 		client := &http.Client{Timeout: 8 * time.Second}
 		res, err := client.Do(req)
 		if err != nil {
@@ -108,10 +123,18 @@ func TestRaftRecovery(t *testing.T) {
 		}
 		return string(b)
 	}
+	return raftLab{spec, cfg, dirs, servers, start, stop, leader, call}
+}
+
+func TestRaftRecovery(t *testing.T) {
+	lab := newRaftLab(t, 3, RaftOptions{})
+	dirs, cfg, spec, servers := lab.dirs, lab.cfg, lab.spec, lab.servers
+	start, stop, leader, call := lab.start, lab.stop, lab.leader, lab.call
 	for i := range servers {
 		start(i)
 	}
 	first := leader()
+	call(first, "GET", "/admin/raft/members", "", "client-test", 404)
 	follower := (first + 1) % 3
 	call(follower, "POST", "/internal/raft", "", "client-test", 403)
 	call(follower, "GET", "/get?key=x", "", "", 401)
@@ -167,6 +190,8 @@ func TestRaftRecovery(t *testing.T) {
 	stop(3 - first - second)
 	// A single survivor must reject reads as well as writes.
 	time.Sleep(1300 * time.Millisecond)
+	call(second, "GET", "/readyz", "", "client-test", 503)
+	call(second, "GET", "/livez", "", "client-test", 200)
 	call(second, "GET", "/get?key=x", "", "client-test", 503)
 	call(second, "POST", "/set", `{"key":"x","value":"bad"}`, "client-test", 503)
 	stop(second)

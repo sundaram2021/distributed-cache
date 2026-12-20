@@ -16,7 +16,7 @@ import (
 // known origins. Never retry an ambiguous write on a different leader.
 func (cs *CacheServer) toLeader(ctx context.Context, path, method string, body []byte) (*http.Response, error) {
 	leader, _ := cs.raft.node.LeaderWithID()
-	if leader == "" {
+	if leader == "" || !cs.raft.isVoter(cs.raft.id) {
 		return nil, errRaftUnavailable
 	}
 	req, err := http.NewRequestWithContext(ctx, method, string(leader)+"/internal/leader"+path, bytes.NewReader(body))
@@ -24,11 +24,12 @@ func (cs *CacheServer) toLeader(ctx context.Context, path, method string, body [
 		return nil, err
 	}
 	req.Header.Set(groupHeader, cs.raft.stream.group)
+	req.Header.Set("X-Cache-Source", cs.raft.id)
 	return cs.writeClient.Do(req)
 }
 func (cs *CacheServer) leaderOnly(handler http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if cs.raft.node.State() != raft.Leader || r.Header.Get(groupHeader) != cs.raft.stream.group {
+		if cs.raft.node.State() != raft.Leader || r.Header.Get(groupHeader) != cs.raft.stream.group || !cs.raft.isVoter(r.Header.Get("X-Cache-Source")) {
 			http.Error(w, errRaftUnavailable.Error(), 503)
 			return
 		}

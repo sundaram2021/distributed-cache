@@ -168,6 +168,8 @@ func (cs *CacheServer) Handler() http.Handler {
 		}
 	}
 	register("/health", false, cs.HealthHandler)
+	register("/readyz", false, cs.ReadyHandler)
+	register("/livez", false, cs.LiveHandler)
 	register("/stats", false, cs.StatsHandler)
 	register("/metrics", false, cs.MetricsHandler)
 	register("/metrics/json", false, cs.DetailedMetricsHandler)
@@ -175,6 +177,12 @@ func (cs *CacheServer) Handler() http.Handler {
 		register("/cluster/status", false, cs.raft.serveStatus)
 		register("/internal/raft", true, cs.raft.stream.upgrade)
 		register("/internal/leader/resp", true, cs.leaderOnly(cs.leaderRESP))
+		register("/internal/leader/readyz", true, cs.leaderOnly(cs.LeaderReadyHandler))
+		register("/internal/raft-check", true, cs.raft.serveRaftCheck)
+		if cs.raft.adminToken != "" {
+			// A separate credential is required even on a client-authenticated listener.
+			mux.HandleFunc("/admin/raft/members", cs.serveMembership)
+		}
 		return mux
 	}
 	register("/cluster/status", false, cs.ClusterStatusHandler)

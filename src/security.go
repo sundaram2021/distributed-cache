@@ -1,6 +1,9 @@
 package src
 
 import (
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/pbkdf2"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -15,11 +18,11 @@ import (
 
 // SecurityManager handles authentication, authorization, and encryption
 type SecurityManager struct {
-	apiKeys    map[string]*APIKey
-	sessions   map[string]*Session
-	encryptKey []byte
-	mu         sync.RWMutex
-	config     *SecurityConfig
+	apiKeys  map[string]*APIKey
+	sessions map[string]*Session
+	aead     cipher.AEAD
+	mu       sync.RWMutex
+	config   *SecurityConfig
 }
 
 // APIKey represents an API key with permissions
@@ -47,28 +50,20 @@ func NewSecurityManager(config *SecurityConfig) (*SecurityManager, error) {
 		return nil, nil
 	}
 
-	var encryptKey []byte
+	var aead cipher.AEAD
 	if config.EnableEncryption {
-		if config.EncryptionKey != "" {
-			key, err := hex.DecodeString(config.EncryptionKey)
-			if err != nil {
-				return nil, fmt.Errorf("invalid encryption key: %v", err)
-			}
-			encryptKey = key
-		} else {
-			// Generate a random key
-			encryptKey = make([]byte, 32)
-			if _, err := rand.Read(encryptKey); err != nil {
-				return nil, fmt.Errorf("failed to generate encryption key: %v", err)
-			}
+		var err error
+		aead, err = newAEAD(config.EncryptionKey)
+		if err != nil {
+			return nil, err
 		}
 	}
 
 	sm := &SecurityManager{
-		apiKeys:    make(map[string]*APIKey),
-		sessions:   make(map[string]*Session),
-		encryptKey: encryptKey,
-		config:     config,
+		apiKeys:  make(map[string]*APIKey),
+		sessions: make(map[string]*Session),
+		aead:     aead,
+		config:   config,
 	}
 
 	// Initialize with configured API keys
@@ -91,7 +86,7 @@ func (sm *SecurityManager) CreateAPIKey(key, name string, permissions []string) 
 	sm.apiKeys[key] = &APIKey{
 		Key:         key,
 		Name:        name,
-		Permissions: permissions,
+		Permissions: append([]string(nil), permissions...),
 		CreatedAt:   time.Now(),
 		Enabled:     true,
 	}
@@ -113,7 +108,7 @@ func (sm *SecurityManager) ValidateAPIKey(key string) ([]string, bool) {
 
 	// Update last used time
 	apiKey.LastUsed = time.Now()
-	return apiKey.Permissions, true
+	return append([]string(nil), apiKey.Permissions...), true
 }
 
 // CreateSession creates a new session
@@ -159,35 +154,31 @@ func (sm *SecurityManager) ValidateSession(sessionID, ipAddress string) (string,
 	return session.UserID, true
 }
 
-// Encrypt encrypts data if encryption is enabled
-func (sm *SecurityManager) Encrypt(data []byte) ([]byte, error) {
-	if sm == nil || !sm.config.EnableEncryption {
-		return data, nil
+func newAEAD(encoded string) (cipher.AEAD, error) {
+	key, err := hex.DecodeString(strings.TrimSpace(encoded))
+	if err != nil || len(key) != 32 {
+		return nil, fmt.Errorf("encryption requires a 32-byte key encoded as 64 hex digits")
 	}
-
-	// Simple XOR encryption for demonstration
-	// In production, use proper encryption like AES-GCM
-	encrypted := make([]byte, len(data))
-	for i, b := range data {
-		encrypted[i] = b ^ sm.encryptKey[i%len(sm.encryptKey)]
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
 	}
-
-	return encrypted, nil
+	return cipher.NewGCMWithRandomNonce(block)
 }
 
-// Decrypt decrypts data if encryption is enabled
-func (sm *SecurityManager) Decrypt(data []byte) ([]byte, error) {
-	if sm == nil || !sm.config.EnableEncryption {
+// Encrypt uses a fresh random nonce, included in the result by crypto/cipher.
+func (sm *SecurityManager) Encrypt(data []byte) ([]byte, error) {
+	if sm == nil || sm.aead == nil {
 		return data, nil
 	}
+	return sm.aead.Seal(nil, nil, data, []byte("dcache-data-v1")), nil
+}
 
-	// Simple XOR decryption
-	decrypted := make([]byte, len(data))
-	for i, b := range data {
-		decrypted[i] = b ^ sm.encryptKey[i%len(sm.encryptKey)]
+func (sm *SecurityManager) Decrypt(data []byte) ([]byte, error) {
+	if sm == nil || sm.aead == nil {
+		return data, nil
 	}
-
-	return decrypted, nil
+	return sm.aead.Open(nil, nil, data, []byte("dcache-data-v1"))
 }
 
 // AuthMiddleware provides HTTP authentication middleware
@@ -296,14 +287,30 @@ func generateRandomString(length int) string {
 	return base64.URLEncoding.EncodeToString(bytes)[:length]
 }
 
-// HashPassword hashes a password using SHA256
+// HashPassword produces a versioned password verifier. Legacy unsalted
+// hashes must be reset before use. This is separate from bearer-token auth.
 func HashPassword(password string) string {
-	hash := sha256.Sum256([]byte(password))
-	return hex.EncodeToString(hash[:])
+	salt := make([]byte, 16)
+	rand.Read(salt)
+	return passwordVerifier(password, salt)
 }
 
-// ComparePassword compares a password with its hash
+func passwordVerifier(password string, salt []byte) string {
+	key, err := pbkdf2.Key(sha256.New, password, salt, 600000, 32)
+	if err != nil {
+		panic(err)
+	} // fixed, valid output length
+	return "pbkdf2-sha256$600000$" + hex.EncodeToString(salt) + "$" + hex.EncodeToString(key)
+}
+
 func ComparePassword(password, hash string) bool {
-	passwordHash := HashPassword(password)
-	return subtle.ConstantTimeCompare([]byte(passwordHash), []byte(hash)) == 1
+	fields := strings.SplitN(hash, "$", 4)
+	if len(fields) != 4 || len(fields[2]) != 32 || len(fields[3]) != 64 {
+		return false
+	}
+	salt, err := hex.DecodeString(fields[2])
+	if err != nil {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(passwordVerifier(password, salt)), []byte(hash)) == 1
 }

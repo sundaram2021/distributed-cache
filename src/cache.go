@@ -32,6 +32,7 @@ type CacheItem struct {
 	LastAccessed time.Time
 	AccessCount  int64
 	Size         int64
+	rawSize      int64
 }
 
 // entry is a helper struct for LRU/LFU eviction
@@ -39,19 +40,26 @@ type entry struct {
 	key   string
 	value *CacheItem
 	freq  int64 // for LFU
+	index int
 }
 
 // PriorityQueue implements heap.Interface for LFU eviction
 type PriorityQueue []*entry
 
-func (pq PriorityQueue) Len() int            { return len(pq) }
-func (pq PriorityQueue) Less(i, j int) bool  { return pq[i].freq < pq[j].freq }
-func (pq PriorityQueue) Swap(i, j int)       { pq[i], pq[j] = pq[j], pq[i] }
-func (pq *PriorityQueue) Push(x interface{}) { *pq = append(*pq, x.(*entry)) }
+func (pq PriorityQueue) Len() int           { return len(pq) }
+func (pq PriorityQueue) Less(i, j int) bool { return pq[i].freq < pq[j].freq }
+func (pq PriorityQueue) Swap(i, j int)      { pq[i], pq[j] = pq[j], pq[i]; pq[i].index = i; pq[j].index = j }
+func (pq *PriorityQueue) Push(x interface{}) {
+	e := x.(*entry)
+	e.index = len(*pq)
+	*pq = append(*pq, e)
+}
 func (pq *PriorityQueue) Pop() interface{} {
 	old := *pq
 	n := len(old)
 	item := old[n-1]
+	old[n-1] = nil
+	item.index = -1
 	*pq = old[0 : n-1]
 	return item
 }
@@ -68,6 +76,8 @@ type CacheStats struct {
 	CurrentSize      int64
 	CurrentItems     int64
 	MemoryUsage      int64
+	VersionBytes     int64
+	VersionBudget    int64
 	CompressionRatio float64
 }
 
@@ -86,7 +96,8 @@ type Cache struct {
 	cleanupTicker      *time.Ticker
 	stopCleanup        chan bool
 	compressionLevel   int
-	memoryThreshold    float64
+	versionBytes       int64
+	uncompressed       int64
 	persistenceManager *PersistenceManager
 	versions           map[string]metadata
 	clock              int64
@@ -96,17 +107,12 @@ type Cache struct {
 
 // NewCache creates a new advanced cache
 func NewCache(capacity int) *Cache {
-	capacity = max(capacity, 1)
-	config := &CacheConfig{
-		MaxSize:              100 * 1024 * 1024, // 100MB
-		MaxItems:             capacity,
-		DefaultTTL:           1 * time.Hour,
-		EvictionPolicy:       "LRU",
-		CleanupInterval:      1 * time.Minute,
-		EnableCompression:    true,
-		CompressionThreshold: 1024,
-	}
+	cfg := DefaultConfig().Cache
+	cfg.MaxItems = max(1, capacity)
+	return configuredCache(&cfg, 6)
+}
 
+func configuredCache(config *CacheConfig, compressionLevel int) *Cache {
 	policy := LRU
 	switch config.EvictionPolicy {
 	case "LFU":
@@ -127,8 +133,7 @@ func NewCache(capacity int) *Cache {
 		evictionPolicy:   policy,
 		maxSize:          config.MaxSize,
 		maxItems:         config.MaxItems,
-		compressionLevel: 6,
-		memoryThreshold:  0.8,
+		compressionLevel: compressionLevel,
 		stopCleanup:      make(chan bool),
 	}
 
@@ -144,9 +149,13 @@ func (c *Cache) Set(key, value string, ttl time.Duration) {
 	c.SetBytes(key, valueBytes, ttl)
 }
 
-// SetBytes adds or updates a cache entry with byte value
+// SetBytes sets a value. A zero TTL stores a persistent key.
 func (c *Cache) SetBytes(key string, value []byte, ttl time.Duration) {
-	_, _, err := c.change(key, replaceValue(value, time.Now().Add(ttl).UnixNano()))
+	var expiry int64
+	if ttl != 0 {
+		expiry = time.Now().Add(ttl).UnixNano()
+	}
+	_, _, err := c.change(key, replaceValue(value, expiry))
 	if err != nil {
 		log.Printf("Cache write failed: %v", err)
 	}
@@ -162,7 +171,7 @@ func (c *Cache) storeLocked(key string, value []byte, expiry time.Time) {
 	processedValue := bytes.Clone(value)
 	if c.config.EnableCompression && len(value) > c.config.CompressionThreshold {
 		encoded, err := c.compress(value)
-		if err == nil {
+		if err == nil && len(encoded) < len(value) {
 			processedValue = encoded
 			compressed = true
 		}
@@ -175,7 +184,7 @@ func (c *Cache) storeLocked(key string, value []byte, expiry time.Time) {
 		CreatedTime:  time.Now(),
 		LastAccessed: time.Now(),
 		AccessCount:  0,
-		Size:         int64(len(processedValue)),
+		Size:         int64(len(processedValue)), rawSize: int64(len(value)),
 	}
 
 	// Remove existing item
@@ -189,6 +198,10 @@ func (c *Cache) storeLocked(key string, value []byte, expiry time.Time) {
 	// Add new item
 	elem := c.lruList.PushFront(&entry{key: key, value: item})
 	c.items[key] = elem
+	c.uncompressed += item.rawSize
+	if c.evictionPolicy == LFU {
+		heap.Push(&c.lfuHeap, elem.Value)
+	}
 	c.currentSize += item.Size
 	atomic.AddInt64(&c.stats.CurrentItems, 1)
 	atomic.StoreInt64(&c.stats.CurrentSize, c.currentSize)
@@ -232,19 +245,7 @@ func (c *Cache) GetBytes(key string) ([]byte, bool) {
 		return nil, false
 	}
 
-	// Update access metadata
-	item.LastAccessed = time.Now()
-	atomic.AddInt64(&item.AccessCount, 1)
-	entry.freq = item.AccessCount
-
-	// Update position based on eviction policy
-	switch c.evictionPolicy {
-	case LRU:
-		c.lruList.MoveToFront(elem)
-	case LFU:
-		heap.Fix(&c.lfuHeap, c.findInHeap(key))
-	}
-
+	c.touch(elem)
 	atomic.AddInt64(&c.stats.Hits, 1)
 
 	// Decompress if needed
@@ -272,8 +273,29 @@ func (c *Cache) Delete(key string) bool {
 
 // Helper methods
 
+func (c *Cache) touch(elem *list.Element) {
+	entry := elem.Value.(*entry)
+	item := entry.value
+	item.LastAccessed = time.Now()
+	atomic.AddInt64(&item.AccessCount, 1)
+	entry.freq = item.AccessCount
+
+	// Update position based on eviction policy
+	switch c.evictionPolicy {
+	case LRU:
+		c.lruList.MoveToFront(elem)
+	case LFU:
+		heap.Fix(&c.lfuHeap, entry.index)
+	}
+
+}
+
 func (c *Cache) removeElement(elem *list.Element) {
 	entry := elem.Value.(*entry)
+	if c.evictionPolicy == LFU {
+		heap.Remove(&c.lfuHeap, entry.index)
+	}
+	c.uncompressed -= entry.value.rawSize
 	delete(c.items, entry.key)
 	c.lruList.Remove(elem)
 	c.currentSize -= entry.value.Size
@@ -282,11 +304,6 @@ func (c *Cache) removeElement(elem *list.Element) {
 }
 
 func (c *Cache) enforceCapacity(newItemSize int64) {
-	// Check memory threshold
-	if c.getMemoryUsageRatio() > c.memoryThreshold {
-		c.evictItems(1)
-	}
-
 	// Check item count
 	for len(c.items) >= c.maxItems {
 		c.evictItems(1)
@@ -322,7 +339,7 @@ func (c *Cache) evictLRU() {
 
 func (c *Cache) evictLFU() {
 	if c.lfuHeap.Len() > 0 {
-		entry := heap.Pop(&c.lfuHeap).(*entry)
+		entry := c.lfuHeap[0]
 		if elem, found := c.items[entry.key]; found {
 			c.removeElement(elem)
 		}
@@ -336,7 +353,7 @@ func (c *Cache) evictTTL() {
 
 	for _, elem := range c.items {
 		entry := elem.Value.(*entry)
-		if oldestElem == nil || entry.value.ExpiryTime.Before(oldestTime) {
+		if oldestElem == nil || (!entry.value.ExpiryTime.IsZero() && (oldestTime.IsZero() || entry.value.ExpiryTime.Before(oldestTime))) {
 			oldestElem = elem
 			oldestTime = entry.value.ExpiryTime
 		}
@@ -352,15 +369,6 @@ func (c *Cache) evictRandom() {
 		c.removeElement(elem)
 		break // Remove first (random) item
 	}
-}
-
-func (c *Cache) findInHeap(key string) int {
-	for i, entry := range c.lfuHeap {
-		if entry.key == key {
-			return i
-		}
-	}
-	return -1
 }
 
 func (c *Cache) compress(data []byte) ([]byte, error) {
@@ -397,12 +405,6 @@ func (c *Cache) getMemoryUsage() int64 {
 	var m runtime.MemStats
 	runtime.ReadMemStats(&m)
 	return int64(m.Alloc)
-}
-
-func (c *Cache) getMemoryUsageRatio() float64 {
-	var m runtime.MemStats
-	runtime.ReadMemStats(&m)
-	return float64(m.Alloc) / float64(m.Sys)
 }
 
 func (c *Cache) startCleanup() {
@@ -449,8 +451,10 @@ func (c *Cache) GetStats() CacheStats {
 	stats.CurrentSize = c.currentSize
 	stats.MemoryUsage = c.getMemoryUsage()
 
-	if stats.Sets > 0 {
-		stats.CompressionRatio = float64(stats.CurrentSize) / float64(stats.Sets)
+	stats.VersionBytes = c.versionBytes
+	stats.VersionBudget = c.config.VersionBudget
+	if c.uncompressed > 0 {
+		stats.CompressionRatio = float64(c.currentSize) / float64(c.uncompressed)
 	}
 
 	return stats

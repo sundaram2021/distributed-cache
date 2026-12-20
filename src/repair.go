@@ -18,13 +18,36 @@ func OpenCacheServer(peers []string, id string, persistence PersistenceConfig, i
 }
 
 func OpenCacheServerWithSecurity(peers []string, id string, persistence PersistenceConfig, interval time.Duration, security SecurityConfig) (*CacheServer, error) {
+	cfg := DefaultConfig()
+	cfg.Cluster.NodeID = id
+	cfg.Persistence = persistence
+	cfg.Security = security
+	return OpenConfiguredCacheServer(peers, cfg, interval)
+}
+
+// OpenConfiguredCacheServer applies storage limits before replaying the WAL.
+func OpenConfiguredCacheServer(peers []string, cfg *Config, interval time.Duration) (*CacheServer, error) {
+	id, persistence, security := cfg.Cluster.NodeID, cfg.Persistence, cfg.Security
+	c := cfg.Cache
+	if c.MaxItems < 1 || c.MaxSize < 1 || c.VersionBudget < 1 || c.CleanupInterval <= 0 || c.CompressionThreshold < 0 || cfg.Server.CompressionLevel < -2 || cfg.Server.CompressionLevel > 9 {
+		return nil, errors.New("invalid cache limits, cleanup interval or compression parameter")
+	}
+	switch c.EvictionPolicy {
+	case "LRU", "LFU", "TTL", "Random":
+	default:
+		return nil, errors.New("eviction_policy must be LRU, LFU, TTL or Random")
+	}
 	if interval < 0 {
 		return nil, errors.New("negative repair interval")
 	}
 	if len(id) > 1024 {
 		return nil, errors.New("node ID too long")
 	}
-	cs := newCacheServer(peers, id)
+	cs := configuredServer(peers, id, cfg)
+	if err := cs.ApplyRuntimeConfig(cfg); err != nil {
+		cs.Close()
+		return nil, err
+	}
 	if err := cs.configureSecurity(security); err != nil {
 		cs.Close()
 		return nil, err

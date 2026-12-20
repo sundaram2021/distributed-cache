@@ -14,8 +14,8 @@ import (
 	"github.com/hashicorp/raft"
 )
 
-// One port per voter serves both the HTTP API and Raft. Only an authenticated
-// peer with the identical voter list can upgrade a connection to a Raft stream.
+// One port per node serves both the HTTP API and Raft. Only an authenticated
+// peer with the identical bootstrap group can upgrade a connection to a Raft stream.
 type raftAddr string
 
 func (a raftAddr) String() string  { return string(a) }

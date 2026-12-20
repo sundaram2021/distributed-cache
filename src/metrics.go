@@ -6,7 +6,7 @@ import (
 	"net/http"
 	"runtime"
 	"sync"
-	"sync/atomic"
+
 	"time"
 )
 
@@ -16,6 +16,7 @@ type MetricsCollector struct {
 	startTime   time.Time
 	httpMetrics *HTTPMetrics
 	mu          sync.RWMutex
+	meanNanos   float64
 }
 
 // HTTPMetrics tracks HTTP request metrics
@@ -62,27 +63,24 @@ func (mc *MetricsCollector) RecordHTTPRequest(method, path string, duration time
 	mc.mu.Lock()
 	defer mc.mu.Unlock()
 
-	atomic.AddInt64(&mc.httpMetrics.RequestCount, 1)
-
-	// Update response time (simple moving average approximation)
-	currentAvg := atomic.LoadInt64(&mc.httpMetrics.ResponseTime)
-	newAvg := (currentAvg + duration.Milliseconds()) / 2
-	atomic.StoreInt64(&mc.httpMetrics.ResponseTime, newAvg)
-
+	h := mc.httpMetrics
+	h.RequestCount++
+	mc.meanNanos += (float64(duration) - mc.meanNanos) / float64(h.RequestCount)
+	h.ResponseTime = int64(mc.meanNanos / float64(time.Millisecond))
 	if statusCode >= 400 {
-		atomic.AddInt64(&mc.httpMetrics.ErrorCount, 1)
+		h.ErrorCount++
 	}
 
 	// Track request types
 	switch path {
 	case "/set":
-		atomic.AddInt64(&mc.httpMetrics.SetRequests, 1)
+		h.SetRequests++
 	case "/get":
-		atomic.AddInt64(&mc.httpMetrics.GetRequests, 1)
+		h.GetRequests++
 	case "/health":
-		atomic.AddInt64(&mc.httpMetrics.HealthRequests, 1)
+		h.HealthRequests++
 	case "/stats":
-		atomic.AddInt64(&mc.httpMetrics.StatusRequests, 1)
+		h.StatusRequests++
 	}
 }
 
@@ -124,9 +122,21 @@ func (mc *MetricsCollector) MetricsHandler(w http.ResponseWriter, r *http.Reques
 
 	metrics := mc.GetDetailedMetrics()
 
-	w.Header().Set("Content-Type", "text/plain")
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 
-	// Prometheus format metrics
+	for _, metric := range []struct {
+		name, kind, help string
+		value            int64
+	}{
+		{"cache_evictions_total", "counter", "Entries removed to meet capacity limits", metrics.Cache.Evictions},
+		{"cache_expired_total", "counter", "Expired entries removed", metrics.Cache.Expired},
+		{"cache_deletes_total", "counter", "Applied delete records", metrics.Cache.Deletes},
+		{"cache_version_bytes", "gauge", "Estimated bytes retained for record versions", metrics.Cache.VersionBytes},
+		{"cache_version_budget_bytes", "gauge", "Configured revision metadata budget", metrics.Cache.VersionBudget},
+		{"http_errors_total", "counter", "Recorded HTTP responses with status 400 or higher", metrics.HTTP.ErrorCount},
+	} {
+		fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s %s\n%s %d\n", metric.name, metric.help, metric.name, metric.kind, metric.name, metric.value)
+	}
 	fmt.Fprintf(w, "# HELP cache_hits_total Total number of cache hits\n")
 	fmt.Fprintf(w, "# TYPE cache_hits_total counter\n")
 	fmt.Fprintf(w, "cache_hits_total %d\n", metrics.Cache.Hits)

@@ -132,12 +132,24 @@ func (c *Cache) installLocked(r record, durable bool) error {
 	if !r.valid() || int64(len(r.Value)) > c.maxSize {
 		return errors.New("invalid or oversized record")
 	}
+	// Bound retained revision fences, including deleted and evicted keys.
+	// Refuse growth before fsync rather than discarding a fence and allowing
+	// a late replica to resurrect stale data. This is a logical size budget.
+	key := string(r.Key)
+	previous, exists := c.versions[key]
+	delta := int64(len(r.Version.Origin) - len(previous.Version.Origin))
+	if !exists {
+		delta += int64(192 + len(key))
+	}
+	if c.config.VersionBudget > 0 && c.versionBytes+delta > c.config.VersionBudget {
+		return errors.New("revision metadata full: increase cache.version_budget_bytes")
+	}
 	if durable && c.persistenceManager != nil {
 		if err := c.persistenceManager.append(r); err != nil {
 			return err
 		}
 	}
-	key := string(r.Key)
+	c.versionBytes += delta
 	c.clock = max(c.clock, r.Version.Tick)
 	c.versions[key] = r.metadata
 	if r.dead() {

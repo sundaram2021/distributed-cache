@@ -16,7 +16,7 @@ import (
 
 // RateLimiter implements a simple token bucket rate limiter
 type RateLimiter struct {
-	tokens     int
+	tokens     float64
 	maxTokens  int
 	refillRate int
 	lastRefill time.Time
@@ -26,7 +26,7 @@ type RateLimiter struct {
 // NewRateLimiter creates a new rate limiter
 func NewRateLimiter(maxTokens, refillRate int) *RateLimiter {
 	return &RateLimiter{
-		tokens:     maxTokens,
+		tokens:     float64(maxTokens),
 		maxTokens:  maxTokens,
 		refillRate: refillRate,
 		lastRefill: time.Now(),
@@ -39,18 +39,9 @@ func (rl *RateLimiter) Allow() bool {
 	defer rl.mu.Unlock()
 
 	now := time.Now()
-	elapsed := now.Sub(rl.lastRefill)
-	tokensToAdd := int(elapsed.Seconds()) * rl.refillRate
-
-	if tokensToAdd > 0 {
-		rl.tokens += tokensToAdd
-		if rl.tokens > rl.maxTokens {
-			rl.tokens = rl.maxTokens
-		}
-		rl.lastRefill = now
-	}
-
-	if rl.tokens > 0 {
+	rl.tokens = math.Min(float64(rl.maxTokens), rl.tokens+now.Sub(rl.lastRefill).Seconds()*float64(rl.refillRate))
+	rl.lastRefill = now
+	if rl.tokens >= 1 {
 		rl.tokens--
 		return true
 	}
@@ -102,13 +93,17 @@ func NewCacheServerWithID(peers []string, id string) *CacheServer {
 
 // Build the membership before starting any background work.
 func newCacheServer(peers []string, id string) *CacheServer {
+	return configuredServer(peers, id, DefaultConfig())
+}
+func configuredServer(peers []string, id string, input *Config) *CacheServer {
 	config := DefaultConfig()
+	config.Cache = input.Cache
 	config.Cluster.NodeID = id
 	ctx, cancel := context.WithCancel(context.Background())
 	cs := &CacheServer{
 		ctx:    ctx,
 		cancel: cancel,
-		cache:  NewCache(config.Cache.MaxItems),
+		cache:  configuredCache(&config.Cache, input.Server.CompressionLevel),
 		hash:   NewHash(config.Cluster.VirtualNodes),
 		config: config,
 		writeClient: &http.Client{
@@ -198,6 +193,21 @@ func ParseConsistencyLevel(raw string) (ConsistencyLevel, error) {
 	}
 }
 
+// Limit both payload size and JSON document count. Decode into pointers
+// to distinguish an explicit empty string from a missing or null field.
+func decodeOne(body io.Reader, limit int64, dst any) error {
+	bounded := &io.LimitedReader{R: body, N: limit + 1}
+	dec := json.NewDecoder(bounded)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	if dec.Decode(new(any)) != io.EOF || bounded.N <= 0 {
+		return errors.New("trailing data or request too large")
+	}
+	return nil
+}
+
 func (cs *CacheServer) handleSet(r *http.Request) (int, string) {
 	if r.Method != http.MethodPost {
 		return http.StatusMethodNotAllowed, "POST required"
@@ -208,11 +218,22 @@ func (cs *CacheServer) handleSet(r *http.Request) (int, string) {
 	if !cs.rateLimiter.Allow() {
 		return http.StatusTooManyRequests, "Rate limit exceeded"
 	}
-	var req writeRequest
-	if err := json.NewDecoder(io.LimitReader(r.Body, maxFrame)).Decode(&req); err != nil {
+	var input struct {
+		Key, Value *string
+		TTL        int64
+		Record     *record
+	}
+	if err := decodeOne(r.Body, maxFrame, &input); err != nil || input.Record == nil && (input.Key == nil || input.Value == nil) {
 		return http.StatusBadRequest, "Invalid JSON write"
 	}
-	if len(req.Key) > maxKeyBytes || len(req.Value) > maxValueBytes || req.TTL > math.MaxInt64/int64(time.Second) {
+	req := writeRequest{Record: input.Record, TTL: input.TTL}
+	if input.Key != nil {
+		req.Key = *input.Key
+	}
+	if input.Value != nil {
+		req.Value = *input.Value
+	}
+	if req.TTL < 0 || len(req.Key) > maxKeyBytes || len(req.Value) > maxValueBytes || req.TTL > math.MaxInt64/int64(time.Second) {
 		return http.StatusBadRequest, "Invalid key, value or TTL"
 	}
 	ttl := cs.config.Cache.DefaultTTL
@@ -221,6 +242,10 @@ func (cs *CacheServer) handleSet(r *http.Request) (int, string) {
 	}
 	if ttl > time.Duration(math.MaxInt64-time.Now().UnixNano()) {
 		return http.StatusBadRequest, "TTL too large"
+	}
+	var expiresAt int64
+	if ttl > 0 {
+		expiresAt = time.Now().Add(ttl).UnixNano()
 	}
 	rawLevel := r.Header.Get(consistencyHeader)
 	level, err := ParseConsistencyLevel(rawLevel)
@@ -239,7 +264,7 @@ func (cs *CacheServer) handleSet(r *http.Request) (int, string) {
 			err = cs.cache.applyReplica(*req.Record)
 		} else {
 			// Accept simple SET messages from the original protocol.
-			_, _, err = cs.cache.change(req.Key, replaceValue([]byte(req.Value), time.Now().Add(ttl).UnixNano()))
+			_, _, err = cs.cache.change(req.Key, replaceValue([]byte(req.Value), expiresAt))
 		}
 		if errors.Is(err, errStale) {
 			return http.StatusConflict, "Newer revision already stored"
@@ -279,7 +304,7 @@ func (cs *CacheServer) handleSet(r *http.Request) (int, string) {
 		}
 	}
 
-	_, _, err = cs.coordinate(r.Context(), req.Key, replaceValue([]byte(req.Value), time.Now().Add(ttl).UnixNano()), level)
+	_, _, err = cs.coordinate(r.Context(), req.Key, replaceValue([]byte(req.Value), expiresAt), level)
 	if err != nil {
 		return http.StatusServiceUnavailable, err.Error()
 	}
@@ -311,6 +336,9 @@ func (cs *CacheServer) coordinate(ctx context.Context, key string, mutate mutati
 }
 
 func (cs *CacheServer) DeleteHandler(w http.ResponseWriter, r *http.Request) {
+	cs.metrics.HTTPMiddleware(cs.handleDelete, "/delete")(w, r)
+}
+func (cs *CacheServer) handleDelete(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost && r.Method != http.MethodDelete {
 		http.Error(w, "POST or DELETE required", 405)
 		return
@@ -330,7 +358,7 @@ func (cs *CacheServer) DeleteHandler(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodDelete && r.URL.Query().Has("key") {
 		key := r.URL.Query().Get("key")
 		req.Key = &key
-	} else if err := json.NewDecoder(io.LimitReader(r.Body, maxKeyBytes*6+1024)).Decode(&req); err != nil {
+	} else if err := decodeOne(r.Body, maxKeyBytes*6+1024, &req); err != nil {
 		http.Error(w, "Invalid JSON delete", 400)
 		return
 	}
@@ -416,9 +444,14 @@ func (cs *CacheServer) GetHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Rate limit exceeded", status)
 		return
 	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		status = 405
+		http.Error(w, "GET or HEAD required", status)
+		return
+	}
 	key := r.URL.Query().Get("key")
 	level, err := ParseConsistencyLevel(r.Header.Get(consistencyHeader))
-	if err != nil || len(key) > maxKeyBytes {
+	if err != nil || !r.URL.Query().Has("key") || len(key) > maxKeyBytes {
 		status = 400
 		http.Error(w, "Invalid consistency level or key", status)
 		return
