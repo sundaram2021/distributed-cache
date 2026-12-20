@@ -88,10 +88,15 @@ type Cache struct {
 	compressionLevel   int
 	memoryThreshold    float64
 	persistenceManager *PersistenceManager
+	versions           map[string]metadata
+	clock              int64
+	nodeID             string
+	stopOnce           sync.Once
 }
 
 // NewCache creates a new advanced cache
 func NewCache(capacity int) *Cache {
+	capacity = max(capacity, 1)
 	config := &CacheConfig{
 		MaxSize:              100 * 1024 * 1024, // 100MB
 		MaxItems:             capacity,
@@ -114,6 +119,7 @@ func NewCache(capacity int) *Cache {
 
 	cache := &Cache{
 		items:            make(map[string]*list.Element),
+		versions:         make(map[string]metadata),
 		lruList:          list.New(),
 		lfuHeap:          make(PriorityQueue, 0),
 		config:           config,
@@ -126,31 +132,8 @@ func NewCache(capacity int) *Cache {
 		stopCleanup:      make(chan bool),
 	}
 
-	// Initialize persistence if enabled
-	defaultPersistence := PersistenceConfig{
-		Enabled:          false,
-		DataDir:          "./data",
-		WALDir:           "./wal",
-		SyncInterval:     5 * time.Second,
-		CompactionSize:   10 * 1024 * 1024,
-		SnapshotEnabled:  true,
-		SnapshotInterval: 30 * time.Minute,
-	}
-	pm, err := NewPersistenceManager(&defaultPersistence)
-	if err != nil {
-		log.Printf("Failed to initialize persistence: %v", err)
-	}
-	cache.persistenceManager = pm
-
 	heap.Init(&cache.lfuHeap)
 	cache.startCleanup()
-
-	// Load from WAL if persistence is enabled
-	if pm != nil {
-		if err := pm.LoadFromWAL(cache); err != nil {
-			log.Printf("Failed to load from WAL: %v", err)
-		}
-	}
 
 	return cache
 }
@@ -163,18 +146,24 @@ func (c *Cache) Set(key, value string, ttl time.Duration) {
 
 // SetBytes adds or updates a cache entry with byte value
 func (c *Cache) SetBytes(key string, value []byte, ttl time.Duration) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	_, _, err := c.change(key, replaceValue(value, time.Now().Add(ttl).UnixNano()))
+	if err != nil {
+		log.Printf("Cache write failed: %v", err)
+	}
+}
 
+// storeLocked installs a committed value. WAL replay uses the same path
+// as normal writes, without re-appending or double-compressing entries.
+func (c *Cache) storeLocked(key string, value []byte, expiry time.Time) {
 	atomic.AddInt64(&c.stats.Sets, 1)
 
 	// Compress if needed
 	compressed := false
-	processedValue := value
+	processedValue := bytes.Clone(value)
 	if c.config.EnableCompression && len(value) > c.config.CompressionThreshold {
-		var err error
-		processedValue, err = c.compress(value)
+		encoded, err := c.compress(value)
 		if err == nil {
+			processedValue = encoded
 			compressed = true
 		}
 	}
@@ -182,7 +171,7 @@ func (c *Cache) SetBytes(key string, value []byte, ttl time.Duration) {
 	item := &CacheItem{
 		Value:        processedValue,
 		Compressed:   compressed,
-		ExpiryTime:   time.Now().Add(ttl),
+		ExpiryTime:   expiry,
 		CreatedTime:  time.Now(),
 		LastAccessed: time.Now(),
 		AccessCount:  0,
@@ -203,13 +192,11 @@ func (c *Cache) SetBytes(key string, value []byte, ttl time.Duration) {
 	c.currentSize += item.Size
 	atomic.AddInt64(&c.stats.CurrentItems, 1)
 	atomic.StoreInt64(&c.stats.CurrentSize, c.currentSize)
+}
 
-	// Log to WAL if persistence is enabled
-	if c.persistenceManager != nil {
-		if err := c.persistenceManager.WriteEntry("SET", key, processedValue, ttl); err != nil {
-			log.Printf("Failed to write to WAL: %v", err)
-		}
-	}
+// Values without an expiry are used by Redis SET without EX/PX.
+func expired(expiry, now time.Time) bool {
+	return !expiry.IsZero() && !now.Before(expiry)
 }
 
 // Get retrieves a cache entry by its key. It returns the value and a boolean indicating whether the key was found
@@ -238,7 +225,7 @@ func (c *Cache) GetBytes(key string) ([]byte, bool) {
 	item := entry.value
 
 	// Check expiration
-	if time.Now().After(item.ExpiryTime) {
+	if expired(item.ExpiryTime, time.Now()) {
 		c.removeElement(elem)
 		atomic.AddInt64(&c.stats.Expired, 1)
 		atomic.AddInt64(&c.stats.Misses, 1)
@@ -270,29 +257,17 @@ func (c *Cache) GetBytes(key string) ([]byte, bool) {
 		}
 	}
 
-	return value, true
+	return bytes.Clone(value), true
 }
 
 // Delete removes an item from the cache
 func (c *Cache) Delete(key string) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	atomic.AddInt64(&c.stats.Deletes, 1)
-
-	if elem, found := c.items[key]; found {
-		c.removeElement(elem)
-
-		// Log to WAL if persistence is enabled
-		if c.persistenceManager != nil {
-			if err := c.persistenceManager.WriteEntry("DELETE", key, nil, 0); err != nil {
-				log.Printf("Failed to write DELETE to WAL: %v", err)
-			}
-		}
-
-		return true
+	_, existed, err := c.change(key, deleteValue)
+	if err != nil {
+		log.Printf("Cache delete failed: %v", err)
+		return false
 	}
-	return false
+	return existed
 }
 
 // Helper methods
@@ -454,7 +429,7 @@ func (c *Cache) cleanupExpired() {
 
 	for _, elem := range c.items {
 		entry := elem.Value.(*entry)
-		if now.After(entry.value.ExpiryTime) {
+		if expired(entry.value.ExpiryTime, now) {
 			toRemove = append(toRemove, elem)
 		}
 	}
@@ -484,21 +459,10 @@ func (c *Cache) GetStats() CacheStats {
 
 // Stop stops the cache cleanup goroutine
 func (c *Cache) Stop() {
-	close(c.stopCleanup)
-	if c.persistenceManager != nil {
-		c.persistenceManager.Close()
-	}
-}
-
-// getAllItems returns all cache items for persistence
-func (c *Cache) getAllItems() map[string]*CacheItem {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-
-	items := make(map[string]*CacheItem)
-	for _, elem := range c.items {
-		entry := elem.Value.(*entry)
-		items[entry.key] = entry.value
-	}
-	return items
+	c.stopOnce.Do(func() {
+		close(c.stopCleanup)
+		if err := c.persistenceManager.Close(); err != nil {
+			log.Printf("Close WAL: %v", err)
+		}
+	})
 }

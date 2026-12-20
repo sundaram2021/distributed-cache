@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"net/url"
 	"strings"
@@ -80,6 +82,13 @@ type CacheServer struct {
 	rateLimiter *RateLimiter
 	security    *SecurityManager
 	cluster     *ClusterManager
+	ctx         context.Context
+	cancel      context.CancelFunc
+	background  sync.WaitGroup
+	closeOnce   sync.Once
+	// Serialize writes to a key through the requested acknowledgement
+	// threshold. Incoming replica writes only take the cache lock.
+	writers [64]sync.Mutex
 }
 
 func NewCacheServer(peers []string) *CacheServer {
@@ -88,8 +97,7 @@ func NewCacheServer(peers []string) *CacheServer {
 
 func NewCacheServerWithID(peers []string, id string) *CacheServer {
 	cs := newCacheServer(peers, id)
-	go cs.startHealthMonitoring()
-	go cs.cluster.Start()
+	cs.start(5 * time.Second)
 	return cs
 }
 
@@ -97,7 +105,10 @@ func NewCacheServerWithID(peers []string, id string) *CacheServer {
 func newCacheServer(peers []string, id string) *CacheServer {
 	config := DefaultConfig()
 	config.Cluster.NodeID = id
+	ctx, cancel := context.WithCancel(context.Background())
 	cs := &CacheServer{
+		ctx:    ctx,
+		cancel: cancel,
 		cache:  NewCache(config.Cache.MaxItems),
 		hash:   NewHash(config.Cluster.VirtualNodes),
 		config: config,
@@ -109,6 +120,7 @@ func newCacheServer(peers []string, id string) *CacheServer {
 		rateLimiter: NewRateLimiter(config.Server.RateLimitRPS, config.Server.RateLimitRPS),
 	}
 
+	cs.cache.nodeID = id
 	// Initialize metrics collector
 	cs.metrics = NewMetricsCollector(cs.cache)
 
@@ -165,45 +177,74 @@ func (cs *CacheServer) SetHandler(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(status)
 }
 
+type writeRequest struct {
+	Key    string  `json:"key"`
+	Value  string  `json:"value"`
+	TTL    int64   `json:"ttl,omitempty"`
+	Record *record `json:"record,omitempty"`
+}
+
+// ParseConsistencyLevel validates a write threshold. An empty value selects ONE.
+func ParseConsistencyLevel(raw string) (ConsistencyLevel, error) {
+	switch strings.ToUpper(strings.TrimSpace(raw)) {
+	case "", "ONE":
+		return ONE, nil
+	case "QUORUM":
+		return QUORUM, nil
+	case "ALL":
+		return ALL, nil
+	default:
+		return ONE, errors.New("unknown consistency level")
+	}
+}
+
 func (cs *CacheServer) handleSet(r *http.Request) (int, string) {
 	if !cs.rateLimiter.Allow() {
 		return http.StatusTooManyRequests, "Rate limit exceeded"
 	}
-
-	var req struct {
-		Key   string `json:"key"`
-		Value string `json:"value"`
-		TTL   int    `json:"ttl,omitempty"`
+	var req writeRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, maxFrame)).Decode(&req); err != nil {
+		return http.StatusBadRequest, "Invalid JSON write"
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		return http.StatusBadRequest, err.Error()
+	if len(req.Key) > maxKeyBytes || len(req.Value) > maxValueBytes || req.TTL > math.MaxInt64/int64(time.Second) {
+		return http.StatusBadRequest, "Invalid key, value or TTL"
 	}
-
 	ttl := cs.config.Cache.DefaultTTL
 	if req.TTL > 0 {
 		ttl = time.Duration(req.TTL) * time.Second
 	}
-	rawLevel := strings.ToUpper(strings.TrimSpace(r.Header.Get(consistencyHeader)))
-	if rawLevel != "" && rawLevel != "ONE" && rawLevel != "QUORUM" && rawLevel != "ALL" {
+	if ttl > time.Duration(math.MaxInt64-time.Now().UnixNano()) {
+		return http.StatusBadRequest, "TTL too large"
+	}
+	rawLevel := r.Header.Get(consistencyHeader)
+	level, err := ParseConsistencyLevel(rawLevel)
+	if err != nil {
 		return http.StatusBadRequest, "Unknown consistency level"
 	}
-	level := cs.parseConsistencyLevel(rawLevel)
 
-	// A replica must apply the write exactly once, even if its view of the
-	// ring differs from the coordinator's. It must never forward or fan out.
 	if r.Header.Get(replicationHeader) == "true" {
 		if level != ONE {
 			return http.StatusBadRequest, "Replica requests cannot coordinate synchronous writes"
 		}
-		cs.cache.Set(req.Key, req.Value, ttl)
+		if req.Record != nil {
+			if !req.Record.valid() {
+				return http.StatusBadRequest, "Invalid replication record"
+			}
+			err = cs.cache.applyReplica(*req.Record)
+		} else {
+			// Accept simple SET messages from the original protocol.
+			_, _, err = cs.cache.change(req.Key, replaceValue([]byte(req.Value), time.Now().Add(ttl).UnixNano()))
+		}
+		if errors.Is(err, errStale) {
+			return http.StatusConflict, "Newer revision already stored"
+		}
+		if err != nil {
+			return http.StatusInternalServerError, "Replica write failed"
+		}
 		return http.StatusOK, ""
 	}
-
-	// The decoder consumed r.Body. Forward the decoded data, including TTL.
-	req.TTL = int(ttl / time.Second)
-	data, err := json.Marshal(req)
-	if err != nil {
-		return http.StatusInternalServerError, "Failed to encode write"
+	if req.Record != nil {
+		return http.StatusBadRequest, "Unexpected replica record"
 	}
 
 	// Forward at most once. A forwarded write still needs a coordinator.
@@ -223,6 +264,7 @@ func (cs *CacheServer) handleSet(r *http.Request) (int, string) {
 			headers := make(http.Header)
 			headers.Set(consistencyHeader, rawLevel)
 			headers.Set(forwardedSetHeader, "true")
+			data, _ := json.Marshal(req)
 			status := cs.postSet(r.Context(), targets[0].Addr, data, headers)
 			if status >= 400 {
 				return status, "Forwarded write failed"
@@ -231,11 +273,69 @@ func (cs *CacheServer) handleSet(r *http.Request) (int, string) {
 		}
 	}
 
-	cs.cache.Set(req.Key, req.Value, ttl)
-	if !cs.replicateSet(r.Context(), data, level) {
-		return http.StatusServiceUnavailable, "Insufficient write acknowledgements"
+	_, _, err = cs.coordinate(r.Context(), req.Key, replaceValue([]byte(req.Value), time.Now().Add(ttl).UnixNano()), level)
+	if err != nil {
+		return http.StatusServiceUnavailable, err.Error()
 	}
 	return http.StatusOK, ""
+}
+
+// The HTTP and RESP front ends share the same durable write and fanout.
+func (cs *CacheServer) coordinate(ctx context.Context, key string, mutate mutation, level ConsistencyLevel) (record, bool, error) {
+	lock := &cs.writers[cs.hash.hash(key)%uint32(len(cs.writers))]
+	lock.Lock()
+	defer lock.Unlock()
+	r, existed, err := cs.cache.change(key, mutate)
+	if err != nil || r.Version.Tick == 0 {
+		return r, existed, err
+	}
+	if len(cs.peers) > 1 {
+		data, err := json.Marshal(writeRequest{Record: &r})
+		if err != nil {
+			return r, existed, err
+		}
+		if !cs.replicateSet(ctx, data, level) {
+			return r, existed, errors.New("insufficient write acknowledgements")
+		}
+	}
+	return r, existed, nil
+}
+
+func (cs *CacheServer) DeleteHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost && r.Method != http.MethodDelete {
+		http.Error(w, "POST or DELETE required", 405)
+		return
+	}
+	if !cs.rateLimiter.Allow() {
+		http.Error(w, "Rate limit exceeded", 429)
+		return
+	}
+	level, err := ParseConsistencyLevel(r.Header.Get(consistencyHeader))
+	if err != nil {
+		http.Error(w, "Unknown consistency level", 400)
+		return
+	}
+	var req struct {
+		Key *string `json:"key"`
+	}
+	if r.Method == http.MethodDelete && r.URL.Query().Has("key") {
+		key := r.URL.Query().Get("key")
+		req.Key = &key
+	} else if err := json.NewDecoder(io.LimitReader(r.Body, maxKeyBytes*6+1024)).Decode(&req); err != nil {
+		http.Error(w, "Invalid JSON delete", 400)
+		return
+	}
+	if req.Key == nil || len(*req.Key) > maxKeyBytes {
+		http.Error(w, "Invalid key", 400)
+		return
+	}
+	_, existed, err := cs.coordinate(r.Context(), *req.Key, deleteValue, level)
+	if err != nil {
+		http.Error(w, "Delete failed", 503)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]bool{"deleted": existed})
 }
 
 // postSet accepts completed writes only. A redirect, 202, or transport
@@ -279,7 +379,7 @@ func (cs *CacheServer) replicateSet(ctx context.Context, data []byte, level Cons
 			// request has its own client timeout and one buffered result slot.
 			headers := make(http.Header)
 			headers.Set(replicationHeader, "true")
-			status := cs.postSet(context.Background(), peer, data, headers)
+			status := cs.postSet(cs.ctx, peer, data, headers)
 			results <- status == http.StatusOK || status == http.StatusNoContent
 		}(peer)
 	}
@@ -311,7 +411,7 @@ func (cs *CacheServer) GetHandler(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	key := r.URL.Query().Get("key")
-	consistencyLevel := cs.parseConsistencyLevel(r.Header.Get(consistencyHeader))
+	consistencyLevel, _ := ParseConsistencyLevel(r.Header.Get(consistencyHeader))
 
 	targetNodes := cs.hash.GetNodes(key, cs.config.Cluster.ReplicationFactor)
 	if len(targetNodes) == 0 {
@@ -331,6 +431,15 @@ func (cs *CacheServer) GetHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// A known tombstone or expiry must not be turned into a stale read by
+	// forwarding a miss to a peer that has not yet received that revision.
+	cs.cache.mu.RLock()
+	dead := cs.cache.versions[key].dead()
+	cs.cache.mu.RUnlock()
+	if dead {
+		http.NotFound(w, r)
+		return
+	}
 	if handleLocally {
 		value, found := cs.cache.Get(key)
 		if !found {
@@ -356,19 +465,6 @@ func (cs *CacheServer) GetHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 // Helper methods
-
-func (cs *CacheServer) parseConsistencyLevel(header string) ConsistencyLevel {
-	switch header {
-	case "ONE":
-		return ONE
-	case "QUORUM":
-		return QUORUM
-	case "ALL":
-		return ALL
-	default:
-		return ONE // Default to ONE
-	}
-}
 
 func (cs *CacheServer) getRequiredSuccesses(level ConsistencyLevel) int {
 	switch level {
@@ -440,8 +536,14 @@ func (cs *CacheServer) getFromReplicas(key string, nodes []*Node) (string, bool)
 
 func (cs *CacheServer) startHealthMonitoring() {
 	ticker := time.NewTicker(cs.config.Cluster.HealthCheckInterval)
-	for range ticker.C {
-		cs.checkNodeHealth()
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			cs.checkNodeHealth()
+		case <-cs.ctx.Done():
+			return
+		}
 	}
 }
 

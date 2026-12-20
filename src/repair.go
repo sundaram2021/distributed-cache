@@ -1,0 +1,164 @@
+package src
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"time"
+)
+
+// OpenCacheServer completes recovery before exposing a node or starting
+// health checks. WALDir must belong to exactly one running server.
+func OpenCacheServer(peers []string, id string, persistence PersistenceConfig, interval time.Duration) (*CacheServer, error) {
+	if interval < 0 {
+		return nil, errors.New("negative repair interval")
+	}
+	if len(id) > 1024 {
+		return nil, errors.New("node ID too long")
+	}
+	cs := newCacheServer(peers, id)
+	pm, err := NewPersistenceManager(&persistence)
+	if err != nil {
+		cs.Close()
+		return nil, fmt.Errorf("open WAL: %w", err)
+	}
+	cs.cache.persistenceManager = pm
+	if err := pm.LoadFromWAL(cs.cache); err != nil {
+		cs.Close()
+		return nil, fmt.Errorf("recover WAL: %w", err)
+	}
+	cs.start(interval)
+	return cs, nil
+}
+
+func (cs *CacheServer) start(interval time.Duration) {
+	cs.cluster.Start()
+	cs.background.Add(1)
+	go func() { defer cs.background.Done(); cs.startHealthMonitoring() }()
+	if interval <= 0 {
+		return
+	}
+	for _, peer := range cs.peers {
+		if peer == "self" {
+			continue
+		}
+		cs.background.Add(1)
+		go func() {
+			defer cs.background.Done()
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-cs.ctx.Done():
+					return
+				case <-ticker.C:
+					_ = cs.repairPeer(cs.ctx, peer)
+				}
+			}
+		}()
+	}
+}
+
+func (cs *CacheServer) Close() {
+	cs.closeOnce.Do(func() {
+		cs.cancel()
+		cs.cluster.Stop()
+		cs.background.Wait()
+		cs.cache.Stop()
+	})
+}
+
+type hint struct {
+	Key     []byte
+	Version version
+}
+
+const repairBatch = 64
+
+// RepairHandler only answers whether the caller's candidate is newer.
+// Keys and values are never dumped in response to a remote scan.
+func (cs *CacheServer) RepairHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST required", 405)
+		return
+	}
+	var candidates []hint
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxFrame)).Decode(&candidates); err != nil || len(candidates) > repairBatch {
+		http.Error(w, "Invalid version batch", 400)
+		return
+	}
+	missing := make([]int, 0)
+	cs.cache.mu.RLock()
+	for i, h := range candidates {
+		if h.Version.compare(cs.cache.versions[string(h.Key)].Version) > 0 {
+			missing = append(missing, i)
+		}
+	}
+	cs.cache.mu.RUnlock()
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(missing)
+}
+
+// Each configured peer receives a bounded manifest request. Values are sent
+// only for missing or older versions. A competing newer write always wins,
+// including one that arrives between comparing and applying a record.
+func (cs *CacheServer) repairPeer(ctx context.Context, peer string) error {
+	cs.cache.mu.RLock()
+	hints := make([]hint, 0, len(cs.cache.versions))
+	for key, m := range cs.cache.versions {
+		if cs.cache.items[key] != nil || m.dead() {
+			hints = append(hints, hint{Key: []byte(key), Version: m.Version})
+		}
+	}
+	cs.cache.mu.RUnlock()
+	for len(hints) > 0 {
+		n := min(repairBatch, len(hints))
+		batch := hints[:n]
+		hints = hints[n:]
+		data, err := json.Marshal(batch)
+		if err != nil {
+			return err
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, peer+"/internal/repair", bytes.NewReader(data))
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := cs.writeClient.Do(req)
+		if err != nil {
+			return err
+		}
+		var missing []int
+		err = json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&missing)
+		resp.Body.Close()
+		if err != nil || resp.StatusCode != 200 || len(missing) > n {
+			return errors.New("invalid repair response")
+		}
+		for _, i := range missing {
+			if i < 0 || i >= n {
+				return errors.New("invalid repair index")
+			}
+			cs.cache.mu.RLock()
+			r, live := cs.cache.currentLocked(string(batch[i].Key))
+			cs.cache.mu.RUnlock()
+			if !live && !r.dead() {
+				continue
+			}
+			payload, err := json.Marshal(writeRequest{Record: &r})
+			if err != nil {
+				return err
+			}
+			headers := make(http.Header)
+			headers.Set(replicationHeader, "true")
+			status := cs.postSet(ctx, peer, payload, headers)
+			if status != 200 && status != 204 && status != 409 {
+				return fmt.Errorf("repair returned HTTP %d", status)
+			}
+		}
+	}
+	return nil
+}

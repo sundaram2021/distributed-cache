@@ -1,9 +1,11 @@
 package src
 
 import (
-	"bufio"
-	"encoding/gob"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"log"
 	"os"
@@ -12,242 +14,306 @@ import (
 	"time"
 )
 
-// WALEntry represents a write-ahead log entry
+// WALEntry retains the original public entry type. The disk format also
+// stores the revision and an absolute expiry shared with replicas.
 type WALEntry struct {
 	Timestamp time.Time
-	Operation string // SET, DELETE
+	Operation string
 	Key       string
 	Value     []byte
 	TTL       time.Duration
 }
 
-// PersistenceManager handles data persistence with WAL
+const walMagic = "DCACHE-1\n"
+const maxFrame = 12 << 20
+
 type PersistenceManager struct {
-	dataDir    string
-	walDir     string
-	walFile    *os.File
-	walWriter  *bufio.Writer
-	walEncoder *gob.Encoder
-	mu         sync.RWMutex
-	syncTicker *time.Ticker
-	stopSync   chan bool
-	config     *PersistenceConfig
+	mu      sync.Mutex
+	walFile *os.File
+	config  PersistenceConfig
+	failed  error
 }
 
-// NewPersistenceManager creates a new persistence manager
-func NewPersistenceManager(config *PersistenceConfig) (*PersistenceManager, error) {
-	if !config.Enabled {
+func NewPersistenceManager(cfg *PersistenceConfig) (*PersistenceManager, error) {
+	if cfg == nil || !cfg.Enabled {
 		return nil, nil
 	}
-
-	// Create directories
-	if err := os.MkdirAll(config.DataDir, 0755); err != nil {
-		return nil, fmt.Errorf("failed to create data directory: %v", err)
+	if cfg.WALDir == "" {
+		return nil, errors.New("WAL directory is required")
 	}
-
-	if err := os.MkdirAll(config.WALDir, 0755); err != nil {
-		return nil, fmt.Errorf("failed to create WAL directory: %v", err)
+	if err := os.MkdirAll(cfg.WALDir, 0700); err != nil {
+		return nil, err
 	}
-
-	pm := &PersistenceManager{
-		dataDir:  config.DataDir,
-		walDir:   config.WALDir,
-		config:   config,
-		stopSync: make(chan bool),
+	f, err := os.OpenFile(filepath.Join(cfg.WALDir, "cache.wal"), os.O_CREATE|os.O_RDWR|os.O_APPEND, 0600)
+	if err != nil {
+		return nil, err
 	}
-
-	// Initialize WAL
-	if err := pm.initWAL(); err != nil {
-		return nil, fmt.Errorf("failed to initialize WAL: %v", err)
+	pm := &PersistenceManager{walFile: f, config: *cfg}
+	if err := initializeLog(f); err != nil {
+		f.Close()
+		return nil, err
 	}
-
-	// Start sync routine
-	pm.startSyncRoutine()
-
 	return pm, nil
 }
 
-// initWAL initializes the write-ahead log
-func (pm *PersistenceManager) initWAL() error {
-	walPath := filepath.Join(pm.walDir, "cache.wal")
-
-	file, err := os.OpenFile(walPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+func initializeLog(f *os.File) error {
+	info, err := f.Stat()
 	if err != nil {
 		return err
 	}
-
-	pm.walFile = file
-	pm.walWriter = bufio.NewWriter(file)
-	pm.walEncoder = gob.NewEncoder(pm.walWriter)
-
+	if info.Size() == 0 {
+		if _, err := io.WriteString(f, walMagic); err != nil {
+			return err
+		}
+		return f.Sync()
+	}
+	b := make([]byte, len(walMagic))
+	if _, err := f.ReadAt(b, 0); err != nil || string(b) != walMagic {
+		return errors.New("unrecognized WAL format, refusing to overwrite")
+	}
 	return nil
 }
 
-// WriteEntry writes an entry to the WAL
-func (pm *PersistenceManager) WriteEntry(operation, key string, value []byte, ttl time.Duration) error {
+// Each frame carries the length, its complement, and a CRC32 of the JSON
+// payload. A corrupt length cannot disguise a damaged frame as a torn tail.
+func writeFrame(w io.Writer, r record) error {
+	if !r.valid() {
+		return errors.New("invalid WAL record")
+	}
+	data, err := json.Marshal(r)
+	if err != nil {
+		return err
+	}
+	if len(data) > maxFrame {
+		return errors.New("WAL frame too large")
+	}
+	size := uint32(len(data))
+	var header [12]byte
+	binary.BigEndian.PutUint32(header[:4], size)
+	binary.BigEndian.PutUint32(header[4:8], ^size)
+	binary.BigEndian.PutUint32(header[8:], crc32.ChecksumIEEE(data))
+	if _, err := w.Write(header[:]); err != nil {
+		return err
+	}
+	_, err = w.Write(data)
+	return err
+}
+
+// No acknowledgement or visible mutation precedes a successful fsync.
+// After an I/O error, fail closed until recovery inspects any partial tail.
+func (pm *PersistenceManager) append(r record) error {
+	pm.mu.Lock()
+	defer pm.mu.Unlock()
+	if pm.failed != nil {
+		return pm.failed
+	}
+	if pm.walFile == nil {
+		return os.ErrClosed
+	}
+	if err := writeFrame(pm.walFile, r); err != nil {
+		pm.failed = err
+	} else {
+		pm.failed = pm.walFile.Sync()
+	}
+	return pm.failed
+}
+
+func (pm *PersistenceManager) WriteEntry(op, key string, val []byte, ttl time.Duration) error {
 	if pm == nil {
 		return nil
 	}
-
-	pm.mu.Lock()
-	defer pm.mu.Unlock()
-
-	entry := WALEntry{
-		Timestamp: time.Now(),
-		Operation: operation,
-		Key:       key,
-		Value:     value,
-		TTL:       ttl,
+	now := time.Now()
+	r := record{Key: []byte(key), Value: val, metadata: metadata{Version: version{Tick: now.UnixNano()}}}
+	switch op {
+	case "DELETE":
+		r.Deleted = true
+		r.Value = nil
+	case "SET":
+		if ttl != 0 {
+			r.ExpiresAt = now.Add(ttl).UnixNano()
+		}
+	default:
+		return fmt.Errorf("unknown operation %q", op)
 	}
-
-	return pm.walEncoder.Encode(entry)
+	return pm.append(r)
 }
 
-// Sync forces a sync of the WAL to disk
 func (pm *PersistenceManager) Sync() error {
 	if pm == nil {
 		return nil
 	}
-
 	pm.mu.Lock()
 	defer pm.mu.Unlock()
-
-	if err := pm.walWriter.Flush(); err != nil {
-		return err
+	if pm.walFile == nil {
+		return os.ErrClosed
 	}
-
+	if pm.failed != nil {
+		return pm.failed
+	}
 	return pm.walFile.Sync()
 }
 
-// LoadFromWAL loads entries from WAL and applies them to cache
-func (pm *PersistenceManager) LoadFromWAL(cache *Cache) error {
-	if pm == nil {
-		return nil
+func (pm *PersistenceManager) scan(visit func(record) error) error {
+	f := pm.walFile
+	if f == nil {
+		return os.ErrClosed
 	}
-
-	walPath := filepath.Join(pm.walDir, "cache.wal")
-
-	file, err := os.Open(walPath)
-	if os.IsNotExist(err) {
-		return nil // No WAL file exists yet
-	}
-	if err != nil {
+	offset := int64(len(walMagic))
+	if _, err := f.Seek(offset, io.SeekStart); err != nil {
 		return err
 	}
-	defer file.Close()
-
-	decoder := gob.NewDecoder(file)
-
 	for {
-		var entry WALEntry
-		err := decoder.Decode(&entry)
+		var header [12]byte
+		_, err := io.ReadFull(f, header[:])
 		if err == io.EOF {
+			return nil
+		}
+		if err == io.ErrUnexpectedEOF {
 			break
 		}
 		if err != nil {
-			log.Printf("Error reading WAL entry: %v", err)
-			continue
+			return err
 		}
-
-		// Apply entry to cache
-		switch entry.Operation {
-		case "SET":
-			expiryTime := entry.Timestamp.Add(entry.TTL)
-			if time.Now().Before(expiryTime) {
-				cache.SetBytes(entry.Key, entry.Value, time.Until(expiryTime))
-			}
-		case "DELETE":
-			cache.Delete(entry.Key)
+		n := binary.BigEndian.Uint32(header[:4])
+		if n == 0 || n > maxFrame || n != ^binary.BigEndian.Uint32(header[4:8]) {
+			return fmt.Errorf("corrupt WAL header at %d", offset)
 		}
+		data := make([]byte, n)
+		if _, err = io.ReadFull(f, data); err == io.EOF || err == io.ErrUnexpectedEOF {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		if crc32.ChecksumIEEE(data) != binary.BigEndian.Uint32(header[8:]) {
+			return fmt.Errorf("WAL checksum mismatch at %d", offset)
+		}
+		var r record
+		if err = json.Unmarshal(data, &r); err != nil || !r.valid() {
+			return fmt.Errorf("invalid WAL payload at %d", offset)
+		}
+		if err := visit(r); err != nil {
+			return err
+		}
+		offset += int64(len(header)) + int64(n)
 	}
-
-	log.Printf("Loaded cache data from WAL")
-	return nil
-}
-
-// CreateSnapshot creates a snapshot of the cache
-func (pm *PersistenceManager) CreateSnapshot(cache *Cache) error {
-	if pm == nil || !pm.config.SnapshotEnabled {
-		return nil
-	}
-
-	pm.mu.Lock()
-	defer pm.mu.Unlock()
-
-	snapshotPath := filepath.Join(pm.dataDir, fmt.Sprintf("snapshot_%d.gob", time.Now().Unix()))
-
-	file, err := os.Create(snapshotPath)
-	if err != nil {
+	log.Printf("Discarding incomplete WAL tail at byte %d", offset)
+	if err := f.Truncate(offset); err != nil {
 		return err
 	}
-	defer file.Close()
+	return f.Sync()
+}
 
-	encoder := gob.NewEncoder(file)
-
-	// Get all cache items (this would need to be implemented in cache)
-	stats := cache.GetStats()
-
-	snapshotData := map[string]interface{}{
-		"timestamp": time.Now(),
-		"stats":     stats,
-		"items":     cache.getAllItems(), // This method needs to be added to cache
+func (pm *PersistenceManager) LoadFromWAL(c *Cache) error {
+	if pm == nil {
+		return nil
 	}
-
-	return encoder.Encode(snapshotData)
-}
-
-// startSyncRoutine starts the background sync routine
-func (pm *PersistenceManager) startSyncRoutine() {
-	pm.syncTicker = time.NewTicker(pm.config.SyncInterval)
-
-	go func() {
-		for {
-			select {
-			case <-pm.syncTicker.C:
-				if err := pm.Sync(); err != nil {
-					log.Printf("WAL sync error: %v", err)
-				}
-			case <-pm.stopSync:
-				pm.syncTicker.Stop()
-				return
-			}
+	// All operations take the cache lock before the log lock.
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	pm.mu.Lock()
+	defer pm.mu.Unlock()
+	return pm.scan(func(r record) error {
+		if r.Version.compare(c.versions[string(r.Key)].Version) <= 0 {
+			return nil
 		}
-	}()
+		return c.installLocked(r, false)
+	})
 }
 
-// Close closes the persistence manager
 func (pm *PersistenceManager) Close() error {
 	if pm == nil {
 		return nil
 	}
-
-	close(pm.stopSync)
-
 	pm.mu.Lock()
 	defer pm.mu.Unlock()
-
-	if pm.walWriter != nil {
-		pm.walWriter.Flush()
+	if pm.walFile == nil {
+		return nil
 	}
-
-	if pm.walFile != nil {
-		return pm.walFile.Close()
-	}
-
-	return nil
+	err := pm.walFile.Close()
+	pm.walFile = nil
+	return errors.Join(pm.failed, err)
 }
 
-// CompactWAL compacts the WAL file by removing old entries
+// CreateSnapshot writes the current records as a standalone recovery log.
+func (pm *PersistenceManager) CreateSnapshot(c *Cache) error {
+	if pm == nil || !pm.config.SnapshotEnabled {
+		return nil
+	}
+	if err := os.MkdirAll(pm.config.DataDir, 0700); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(pm.config.DataDir, "snapshot-*.wal")
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if err := initializeLog(f); err != nil {
+		return err
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	for key := range c.versions {
+		r, live := c.currentLocked(key)
+		if live || r.dead() {
+			if err := writeFrame(f, r); err != nil {
+				return err
+			}
+		}
+	}
+	return f.Sync()
+}
+
+// CompactWAL retains the latest record for each key including deletion
+// fences. This opt-in operation temporarily needs memory for all live keys.
 func (pm *PersistenceManager) CompactWAL() error {
 	if pm == nil {
 		return nil
 	}
-
 	pm.mu.Lock()
 	defer pm.mu.Unlock()
-
-	// Implementation would involve reading WAL, filtering recent entries,
-	// and writing to a new file
-	log.Printf("WAL compaction not yet implemented")
-	return nil
+	if pm.failed != nil {
+		return pm.failed
+	}
+	latest := make(map[string]record)
+	if err := pm.scan(func(r record) error {
+		key := string(r.Key)
+		if r.Version.compare(latest[key].Version) > 0 {
+			if r.dead() {
+				r.Value = nil
+			}
+			latest[key] = r
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(pm.config.WALDir, ".compact-*")
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if f != pm.walFile {
+			f.Close()
+			os.Remove(f.Name())
+		}
+	}()
+	if err := initializeLog(f); err != nil {
+		return err
+	}
+	for _, r := range latest {
+		if err := writeFrame(f, r); err != nil {
+			return err
+		}
+	}
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	path := filepath.Join(pm.config.WALDir, "cache.wal")
+	if err := os.Rename(f.Name(), path); err != nil {
+		return err
+	}
+	old := pm.walFile
+	pm.walFile = f
+	return old.Close()
 }
