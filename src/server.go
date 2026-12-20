@@ -2,15 +2,14 @@ package src
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"log"
-	"net"
 	"net/http"
 	"net/url"
-	"os"
+	"strings"
 	"sync"
 	"time"
 )
@@ -59,6 +58,8 @@ func (rl *RateLimiter) Allow() bool {
 }
 
 const replicationHeader = "X-Replication-Request"
+const forwardedSetHeader = "X-Forwarded-Set"
+const forwardedGetHeader = "X-Forwarded-Get"
 const consistencyHeader = "X-Consistency-Level"
 
 type ConsistencyLevel int
@@ -74,8 +75,7 @@ type CacheServer struct {
 	peers       []string
 	hash        *Hash
 	config      *Config
-	mu          sync.RWMutex
-	health      map[string]bool
+	writeClient *http.Client
 	metrics     *MetricsCollector
 	rateLimiter *RateLimiter
 	security    *SecurityManager
@@ -83,13 +83,29 @@ type CacheServer struct {
 }
 
 func NewCacheServer(peers []string) *CacheServer {
+	return NewCacheServerWithID(peers, "")
+}
+
+func NewCacheServerWithID(peers []string, id string) *CacheServer {
+	cs := newCacheServer(peers, id)
+	go cs.startHealthMonitoring()
+	go cs.cluster.Start()
+	return cs
+}
+
+// Build the membership before starting any background work.
+func newCacheServer(peers []string, id string) *CacheServer {
 	config := DefaultConfig()
+	config.Cluster.NodeID = id
 	cs := &CacheServer{
-		cache:       NewCache(config.Cache.MaxItems),
-		peers:       peers,
-		hash:        NewHash(config.Cluster.VirtualNodes),
-		config:      config,
-		health:      make(map[string]bool),
+		cache:  NewCache(config.Cache.MaxItems),
+		hash:   NewHash(config.Cluster.VirtualNodes),
+		config: config,
+		writeClient: &http.Client{
+			Timeout: 5 * time.Second,
+			// A redirect to another node must never count as a second vote.
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
 		rateLimiter: NewRateLimiter(config.Server.RateLimitRPS, config.Server.RateLimitRPS),
 	}
 
@@ -106,24 +122,16 @@ func NewCacheServer(peers []string) *CacheServer {
 	// Initialize cluster manager
 	cs.cluster = NewClusterManager(config.Cluster.NodeID, &config.Cluster)
 
-	for _, peer := range peers {
-		node := Node{
-			ID:     peer,
-			Addr:   peer,
-			Weight: 1,
+	// The CLI includes "self". Count it and each distinct endpoint exactly once.
+	seen := make(map[string]bool)
+	for _, addr := range append([]string{"self"}, peers...) {
+		peer := strings.TrimRight(strings.TrimSpace(addr), "/")
+		if peer == "" || seen[peer] {
+			continue
 		}
-		cs.hash.AddNode(node)
-		cs.health[peer] = true
-	}
-
-	// Start health monitoring
-	go cs.startHealthMonitoring()
-
-	// Start cluster management
-	go cs.cluster.Start()
-
-	// Add configured peers to cluster
-	for _, peer := range peers {
+		seen[peer] = true
+		cs.peers = append(cs.peers, peer)
+		cs.hash.AddNode(Node{ID: peer, Addr: peer, Weight: 1})
 		if peer != "self" {
 			cs.cluster.AddPeer(peer, peer)
 		}
@@ -147,122 +155,147 @@ func (cs *CacheServer) SecureGetHandler(w http.ResponseWriter, r *http.Request) 
 }
 
 func (cs *CacheServer) SetHandler(w http.ResponseWriter, r *http.Request) {
-	// Rate limiting
-	if !cs.rateLimiter.Allow() {
-		http.Error(w, "Rate limit exceeded", http.StatusTooManyRequests)
+	start := time.Now()
+	status, message := cs.handleSet(r)
+	cs.metrics.RecordHTTPRequest(r.Method, "/set", time.Since(start), status)
+	if message != "" {
+		http.Error(w, message, status)
 		return
 	}
+	w.WriteHeader(status)
+}
 
-	start := time.Now()
-	defer func() {
-		cs.metrics.RecordHTTPRequest(r.Method, "/set", time.Since(start), 200)
-	}()
+func (cs *CacheServer) handleSet(r *http.Request) (int, string) {
+	if !cs.rateLimiter.Allow() {
+		return http.StatusTooManyRequests, "Rate limit exceeded"
+	}
 
 	var req struct {
 		Key   string `json:"key"`
 		Value string `json:"value"`
-		TTL   int    `json:"ttl,omitempty"` // TTL in seconds
+		TTL   int    `json:"ttl,omitempty"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
+		return http.StatusBadRequest, err.Error()
 	}
 
-	// Determine TTL
 	ttl := cs.config.Cache.DefaultTTL
 	if req.TTL > 0 {
 		ttl = time.Duration(req.TTL) * time.Second
 	}
-
-	// Get consistency level
-	consistencyLevel := cs.parseConsistencyLevel(r.Header.Get(consistencyHeader))
-
-	targetNodes := cs.hash.GetNodes(req.Key, cs.config.Cluster.ReplicationFactor)
-	if len(targetNodes) == 0 {
-		http.Error(w, "No available nodes", http.StatusServiceUnavailable)
-		return
+	rawLevel := strings.ToUpper(strings.TrimSpace(r.Header.Get(consistencyHeader)))
+	if rawLevel != "" && rawLevel != "ONE" && rawLevel != "QUORUM" && rawLevel != "ALL" {
+		return http.StatusBadRequest, "Unknown consistency level"
 	}
+	level := cs.parseConsistencyLevel(rawLevel)
 
-	// Check if current node should handle this key
-	handleLocally := false
-	for _, node := range targetNodes {
-		if node.Addr == "self" {
-			handleLocally = true
-			break
+	// A replica must apply the write exactly once, even if its view of the
+	// ring differs from the coordinator's. It must never forward or fan out.
+	if r.Header.Get(replicationHeader) == "true" {
+		if level != ONE {
+			return http.StatusBadRequest, "Replica requests cannot coordinate synchronous writes"
 		}
-	}
-
-	if handleLocally {
-		log.Printf("Setting key %q with value %q on current node", req.Key, req.Value)
 		cs.cache.Set(req.Key, req.Value, ttl)
-
-		// Replicate based on consistency level
-		if r.Header.Get(replicationHeader) == "" {
-			go cs.replicateSet(req.Key, req.Value, ttl, consistencyLevel)
-		}
-	} else {
-		// Forward to primary node
-		primaryNode := targetNodes[0]
-		log.Printf("Forwarding set request for key %q to node %q", req.Key, primaryNode.Addr)
-		cs.forwardSetRequest(primaryNode, r)
+		return http.StatusOK, ""
 	}
-	w.WriteHeader(http.StatusOK)
+
+	// The decoder consumed r.Body. Forward the decoded data, including TTL.
+	req.TTL = int(ttl / time.Second)
+	data, err := json.Marshal(req)
+	if err != nil {
+		return http.StatusInternalServerError, "Failed to encode write"
+	}
+
+	// Forward at most once. A forwarded write still needs a coordinator.
+	if r.Header.Get(forwardedSetHeader) != "true" {
+		targets := cs.hash.GetNodes(req.Key, cs.config.Cluster.ReplicationFactor)
+		if len(targets) == 0 {
+			return http.StatusServiceUnavailable, "No available nodes"
+		}
+		local := false
+		for _, target := range targets {
+			if target.Addr == "self" {
+				local = true
+				break
+			}
+		}
+		if !local {
+			headers := make(http.Header)
+			headers.Set(consistencyHeader, rawLevel)
+			headers.Set(forwardedSetHeader, "true")
+			status := cs.postSet(r.Context(), targets[0].Addr, data, headers)
+			if status >= 400 {
+				return status, "Forwarded write failed"
+			}
+			return status, ""
+		}
+	}
+
+	cs.cache.Set(req.Key, req.Value, ttl)
+	if !cs.replicateSet(r.Context(), data, level) {
+		return http.StatusServiceUnavailable, "Insufficient write acknowledgements"
+	}
+	return http.StatusOK, ""
 }
 
-func (cs *CacheServer) replicateSet(key, value string, ttl time.Duration, consistencyLevel ConsistencyLevel) {
-	cs.mu.RLock()
-	defer cs.mu.RUnlock()
-
-	req := struct {
-		Key   string `json:"key"`
-		Value string `json:"value"`
-		TTL   int    `json:"ttl"`
-	}{
-		Key:   key,
-		Value: value,
-		TTL:   int(ttl.Seconds()),
+// postSet accepts completed writes only. A redirect, 202, or transport
+// failure must not count as a replica acknowledging the stored value.
+func (cs *CacheServer) postSet(ctx context.Context, peer string, data []byte, headers http.Header) int {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, peer+"/set", bytes.NewReader(data))
+	if err != nil {
+		return http.StatusServiceUnavailable
 	}
+	req.Header = headers
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := cs.writeClient.Do(req)
+	if err != nil {
+		cs.hash.UpdateNodeHealth(peer, false)
+		return http.StatusServiceUnavailable
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusNoContent {
+		cs.hash.UpdateNodeHealth(peer, true)
+		return resp.StatusCode
+	}
+	if resp.StatusCode >= 400 {
+		return resp.StatusCode
+	}
+	return http.StatusServiceUnavailable
+}
 
-	data, _ := json.Marshal(req)
-	successCount := 0
-	requiredSuccesses := cs.getRequiredSuccesses(consistencyLevel)
-
-	// Replicate to all peers
+func (cs *CacheServer) replicateSet(ctx context.Context, data []byte, level ConsistencyLevel) bool {
+	// Membership is fixed for this server. Unhealthy peers cannot shrink the
+	// majority. The local cache has already acknowledged one write.
+	needed := cs.getRequiredSuccesses(level) - 1
+	pending := 0
+	results := make(chan bool, len(cs.peers))
 	for _, peer := range cs.peers {
-		if peer != "self" {
-			go func(peer string) {
-				client := &http.Client{Timeout: 5 * time.Second}
-				req, err := http.NewRequest("POST", peer+"/set", bytes.NewReader(data))
-				if err != nil {
-					log.Printf("Failed to create replication request: %v", err)
-					return
-				}
-				req.Header.Set("Content-Type", "application/json")
-				req.Header.Set(replicationHeader, "true")
-
-				resp, err := client.Do(req)
-				if err != nil {
-					log.Printf("Failed to replicate to peer %s: %v", peer, err)
-					cs.hash.UpdateNodeHealth(peer, false)
-					cs.health[peer] = false
-				} else {
-					resp.Body.Close()
-					successCount++
-					cs.hash.UpdateNodeHealth(peer, true)
-					cs.health[peer] = true
-				}
-			}(peer)
+		if peer == "self" {
+			continue
 		}
+		pending++
+		go func(peer string) {
+			// ONE and QUORUM may return before all replicas finish. Each
+			// request has its own client timeout and one buffered result slot.
+			headers := make(http.Header)
+			headers.Set(replicationHeader, "true")
+			status := cs.postSet(context.Background(), peer, data, headers)
+			results <- status == http.StatusOK || status == http.StatusNoContent
+		}(peer)
 	}
 
-	// For synchronous consistency, wait for required successes
-	if consistencyLevel != ONE {
-		// In a real implementation, you'd use channels to wait for responses
-		time.Sleep(100 * time.Millisecond) // Simple wait
-		if successCount < requiredSuccesses {
-			log.Printf("Replication failed: only %d of %d required successes", successCount, requiredSuccesses)
+	for needed > 0 && pending >= needed {
+		select {
+		case ok := <-results:
+			pending--
+			if ok {
+				needed--
+			}
+		case <-ctx.Done():
+			return false
 		}
 	}
+	return needed == 0
 }
 
 func (cs *CacheServer) GetHandler(w http.ResponseWriter, r *http.Request) {
@@ -287,7 +320,10 @@ func (cs *CacheServer) GetHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Check if current node has the data
-	handleLocally := false
+	// The peer names its own address "self", so hash rings may disagree.
+	// A second hop would risk bouncing a miss between nodes.
+	forwarded := r.Header.Get(forwardedGetHeader) == "true"
+	handleLocally := forwarded
 	for _, node := range targetNodes {
 		if node.Addr == "self" {
 			handleLocally = true
@@ -299,7 +335,7 @@ func (cs *CacheServer) GetHandler(w http.ResponseWriter, r *http.Request) {
 		value, found := cs.cache.Get(key)
 		if !found {
 			// Try to get from replicas based on consistency level
-			if consistencyLevel != ONE {
+			if !forwarded && consistencyLevel != ONE {
 				value, found = cs.getFromReplicas(key, targetNodes)
 			}
 			if !found {
@@ -347,10 +383,6 @@ func (cs *CacheServer) getRequiredSuccesses(level ConsistencyLevel) int {
 	}
 }
 
-func (cs *CacheServer) forwardSetRequest(targetNode *Node, r *http.Request) {
-	cs.forwardRequest(targetNode, r)
-}
-
 func (cs *CacheServer) forwardGetRequest(targetNode *Node, r *http.Request, w http.ResponseWriter) {
 	client := &http.Client{
 		Transport: &http.Transport{
@@ -367,7 +399,7 @@ func (cs *CacheServer) forwardGetRequest(targetNode *Node, r *http.Request, w ht
 		return
 	}
 
-	req.Header = r.Header
+	req.Header.Set(forwardedGetHeader, "true")
 	resp, err := client.Do(req)
 	if err != nil {
 		log.Printf("Failed to forward request to node %s: %v", targetNode.Addr, err)
@@ -384,9 +416,14 @@ func (cs *CacheServer) forwardGetRequest(targetNode *Node, r *http.Request, w ht
 func (cs *CacheServer) getFromReplicas(key string, nodes []*Node) (string, bool) {
 	// Try to get from other replica nodes
 	for _, node := range nodes {
-		if node.Addr != "self" && cs.health[node.ID] {
+		if node.Addr != "self" {
 			client := &http.Client{Timeout: 2 * time.Second}
-			resp, err := client.Get(fmt.Sprintf("%s/get?key=%s", node.Addr, key))
+			req, err := http.NewRequest(http.MethodGet, node.Addr+"/get?key="+url.QueryEscape(key), nil)
+			if err != nil {
+				continue
+			}
+			req.Header.Set(forwardedGetHeader, "true")
+			resp, err := client.Do(req)
 			if err == nil {
 				defer resp.Body.Close()
 				if resp.StatusCode == http.StatusOK {
@@ -409,9 +446,6 @@ func (cs *CacheServer) startHealthMonitoring() {
 }
 
 func (cs *CacheServer) checkNodeHealth() {
-	cs.mu.Lock()
-	defer cs.mu.Unlock()
-
 	for _, peer := range cs.peers {
 		if peer != "self" {
 			go func(peer string) {
@@ -422,66 +456,10 @@ func (cs *CacheServer) checkNodeHealth() {
 					resp.Body.Close()
 				}
 
-				cs.mu.Lock()
-				cs.health[peer] = healthy
 				cs.hash.UpdateNodeHealth(peer, healthy)
-				cs.mu.Unlock()
 			}(peer)
 		}
 	}
-}
-func (cs *CacheServer) forwardRequest(targetNode *Node, r *http.Request) {
-	client := &http.Client{
-		Transport: &http.Transport{
-			MaxIdleConnsPerHost: 100,
-		},
-		Timeout: 5 * time.Second,
-	}
-
-	// Create a new request based on the method
-	var req *http.Request
-	var err error
-
-	switch r.Method {
-	case http.MethodGet:
-		// Forward GET request with query parameters
-		getURL := fmt.Sprintf("%s%s?%s", targetNode.Addr, r.URL.Path, r.URL.RawQuery)
-		req, err = http.NewRequest(r.Method, getURL, nil)
-	case http.MethodPost:
-		// Forward POST request with body
-		postURL := fmt.Sprintf("%s%s", targetNode.Addr, r.URL.Path)
-		req, err = http.NewRequest(r.Method, postURL, r.Body)
-	}
-
-	if err != nil {
-		log.Printf("Failed to create forward request: %v", err)
-		return
-	}
-
-	// Copy the headers
-	req.Header = r.Header
-
-	// Perform the request
-	resp, err := client.Do(req)
-	if err != nil {
-		// Check for a "connection refused" error
-		var urlErr *url.Error
-		if errors.As(err, &urlErr) && urlErr.Err != nil {
-			var opErr *net.OpError
-			if errors.As(urlErr.Err, &opErr) && opErr.Op == "dial" {
-				var sysErr *os.SyscallError
-				if errors.As(opErr.Err, &sysErr) && sysErr.Syscall == "connect" {
-					log.Printf("Connection refused to node %s: %v", targetNode.Addr, err)
-					cs.hash.UpdateNodeHealth(targetNode.ID, false)
-					return
-				}
-			}
-		}
-		log.Printf("Failed to forward request to node %s: %v", targetNode.Addr, err)
-		return
-	}
-	io.ReadAll(resp.Body)
-	resp.Body.Close()
 }
 
 // HealthHandler provides a health check endpoint

@@ -1,296 +1,85 @@
 # Distributed Cache
 
-A production-ready, enterprise-grade distributed cache implementation in Go featuring advanced consistent hashing, multiple eviction policies, data compression, configurable replication strategies, comprehensive monitoring, persistence layer, security features, and cluster management.
+A Go cache you can run as three local processes to see what happens when a replica goes offline. Set a time-to-live on a key, choose how many nodes must acknowledge a write, and watch the result through the HTTP API.
 
-## 1. Installation
+**Status** · Experimental, in-memory storage. Use a trusted network. Each process starts with an empty cache.
 
-### Prerequisites
-- Go 1.19 or later
-- Git for cloning the repository
+## Store a value
 
-### Quick Start
+Use Go 1.24.3 or newer. Build once from the repository root.
 
-```bash
-# Clone the repository
-git clone <repository-url>
-cd distributed-cache
-
-# Run a single node
-go run cmd/main.go --port=:8080 --node-id=node1
-
-# Run a cluster (in separate terminals)
-go run cmd/main.go --port=:8080 --node-id=node1 --peers=http://localhost:8081,http://localhost:8082
-go run cmd/main.go --port=:8081 --node-id=node2 --peers=http://localhost:8080,http://localhost:8082
-go run cmd/main.go --port=:8082 --node-id=node3 --peers=http://localhost:8080,http://localhost:8081
+```sh
+go build -o cache-server ./cmd
+./cache-server -port 127.0.0.1:18080
 ```
 
-### Command Line Options
+In a second terminal, write a value that expires in 60 seconds.
 
-| Flag | Description | Default | Example |
-|------|-------------|---------|----------|
-| `--port` | HTTP server port | `:8080` | `--port=:9000` |
-| `--node-id` | Unique node identifier | `""` | `--node-id=cache-node-1` |
-| `--peers` | Comma-separated peer addresses | `""` | `--peers=http://node1:8080,http://node2:8081` |
-| `--config` | Configuration file path | `""` | `--config=./config.json` |
-
-### Building from Source
-
-```bash
-# Build the main server
-go build -o distributed-cache cmd/main.go
-
-# Build the benchmark tool
-go build -o benchmark cmd/benchmark/main.go
-
-# Run tests
-go test ./src/... -v
-
-# Run benchmarks (if implemented)
-go test ./src -bench=. -benchmem
+```sh
+curl -i http://127.0.0.1:18080/set \
+  -H 'Content-Type: application/json' \
+  -d '{"key":"color","value":"indigo","ttl":60}'
+curl 'http://127.0.0.1:18080/get?key=color'
 ```
 
-## 2. Architecture
+Expect HTTP 200 followed by `{"value":"indigo"}`. Reading the same key after expiry returns 404. Keys and values are strings. The default TTL is one hour.
 
-```
-┌─────────────────────────────────────────────────────────────────────────────┐
-│                         Distributed Cache Cluster                           │
-├─────────────────────────────────────────────────────────────────────────────┤
-│  ┌─────────────────┐    ┌─────────────────┐    ┌─────────────────┐         │
-│  │   Cache Node 1  │    │   Cache Node 2  │    │   Cache Node 3  │         │
-│  │    (Leader)     │◄──►│   (Follower)    │◄──►│   (Follower)    │         │
-│  │                 │    │                 │    │                 │         │
-│  │ ┌─────────────┐ │    │ ┌─────────────┐ │    │ ┌─────────────┐ │         │
-│  │ │Security Mgr │ │    │ │Security Mgr │ │    │ │Security Mgr │ │         │
-│  │ │Rate Limiter │ │    │ │Rate Limiter │ │    │ │Rate Limiter │ │         │
-│  │ │Metrics Coll │ │    │ │Metrics Coll │ │    │ │Metrics Coll │ │         │
-│  │ └─────────────┘ │    │ └─────────────┘ │    │ └─────────────┘ │         │
-│  │                 │    │                 │    │                 │         │
-│  │ ┌─────────────┐ │    │ ┌─────────────┐ │    │ ┌─────────────┐ │         │
-│  │ │Advanced     │ │    │ │Advanced     │ │    │ │Advanced     │ │         │
-│  │ │Cache Engine │ │    │ │Cache Engine │ │    │ │Cache Engine │ │         │
-│  │ │- LRU/LFU    │ │    │ │- LRU/LFU    │ │    │ │- LRU/LFU    │ │         │
-│  │ │- Compression│ │    │ │- Compression│ │    │ │- Compression│ │         │
-│  │ │- TTL        │ │    │ │- TTL        │ │    │ │- TTL        │ │         │
-│  │ └─────────────┘ │    │ └─────────────┘ │    │ └─────────────┘ │         │
-│  │                 │    │                 │    │                 │         │
-│  │ ┌─────────────┐ │    │ ┌─────────────┐ │    │ ┌─────────────┐ │         │
-│  │ │Persistence  │ │    │ │Persistence  │ │    │ │Persistence  │ │         │
-│  │ │- WAL        │ │    │ │- WAL        │ │    │ │- WAL        │ │         │
-│  │ │- Snapshots  │ │    │ │- Snapshots  │ │    │ │- Snapshots  │ │         │
-│  │ │- Recovery   │ │    │ │- Recovery   │ │    │ │- Recovery   │ │         │
-│  │ └─────────────┘ │    │ └─────────────┘ │    │ └─────────────┘ │         │
-│  │                 │    │                 │    │                 │         │
-│  │ ┌─────────────┐ │    │ ┌─────────────┐ │    │ ┌─────────────┐ │         │
-│  │ │Hash Ring    │ │    │ │Hash Ring    │ │    │ │Hash Ring    │ │         │
-│  │ │- Virt Nodes │ │    │ │- Virt Nodes │ │    │ │- Virt Nodes │ │         │
-│  │ │- Health     │ │    │ │- Health     │ │    │ │- Health     │ │         │
-│  │ │- Replication│ │    │ │- Replication│ │    │ │- Replication│ │         │
-│  │ └─────────────┘ │    │ └─────────────┘ │    │ └─────────────┘ │         │
-│  └─────────────────┘    └─────────────────┘    └─────────────────┘         │
-│           │                       │                       │                 │
-│           └───────────────────────┼───────────────────────┘                 │
-│                                   │                                         │
-│            Consistent Hash Ring with Virtual Nodes & Replication            │
-│                   Leader Election & Cluster Management                      │
-└─────────────────────────────────────────────────────────────────────────────┘
+## Try a three-node cluster
+
+Stop the single server with Ctrl+C. Run one command in each of three terminals. List each other node exactly once and leave the local address out of its own peer list.
+
+```sh
+./cache-server -port 127.0.0.1:18080 -peers http://127.0.0.1:18081,http://127.0.0.1:18082
 ```
 
-## 3. Features
-
-### Core Cache Features
-- **Advanced Consistent Hashing**: Virtual nodes for optimal load distribution across cluster
-- **Multiple Eviction Policies**: LRU (Least Recently Used), LFU (Least Frequently Used), TTL-based, and Random
-- **Data Compression**: Automatic GZIP compression for values above configurable threshold
-- **Configurable Replication**: Synchronous/asynchronous replication with consistency levels (ONE, QUORUM, ALL)
-- **Memory Management**: Configurable size-based and item-based limits with automatic eviction
-- **TTL Support**: Per-key time-to-live with background clean-up processes
-- **Thread Safety**: Full concurrent access support with optimized locking strategies
-
-### Persistence & Durability
-- **Write-Ahead Logging (WAL)**: All operations logged for crash recovery and durability
-- **Automatic Recovery**: Cache rebuilds from WAL on server restart
-- **Snapshot Support**: Point-in-time cache snapshots for backup and recovery
-- **Configurable Sync**: Adjustable sync intervals for performance vs durability trade-offs
-- **Data Compaction**: Automatic WAL compaction to manage disk space
-
-### Monitoring & Metrics
-- **Prometheus Integration**: `/metrics` endpoint with Prometheus-compatible format
-- **Detailed JSON Metrics**: `/metrics/json` for comprehensive system statistics
-- **HTTP Request Tracking**: Response times, request counts, error rates per endpoint
-- **System Monitoring**: Memory usage, goroutines, garbage collection statistics
-- **Cache Performance**: Hit/miss ratios, eviction counts, compression ratios
-
-### Security & Authentication
-- **API Key Authentication**: Configurable API keys with role-based permissions
-- **CORS Support**: Cross-origin resource sharing with configurable allowed origins
-- **TLS Encryption**: Optional HTTPS support with certificate configuration
-- **Request Authorization**: Fine-grained permissions (read, write, admin)
-- **Data Encryption**: Optional client-side data encryption
-
-### Cluster Management
-- **Leader Election**: Automatic leader election using modified Raft algorithm
-- **Health Monitoring**: Continuous node health checks with automatic failover
-- **Gossip Protocol**: Distributed node discovery and membership management
-- **Load Balancing**: Intelligent request distribution based on node health and load
-- **Fault Tolerance**: Automatic node failure detection and recovery
-
-### Performance Features
-- **Rate Limiting**: Token bucket algorithm with configurable request limits
-- **Connection Pooling**: Optimized HTTP client connections for inter-node communication
-- **Benchmarking Tools**: Built-in load testing utilities for performance analysis
-- **Request Classification**: Separate metrics tracking per endpoint type
-- **Graceful Shutdown**: Clean server termination with signal handling
-
-## 4. Caching Techniques
-
-### Eviction Policies
-
-#### 1. LRU (Least Recently Used)
-- **Default policy** - Most commonly used
-- Removes items that haven't been accessed recently
-- Optimal for temporal locality patterns
-- Time complexity: O(1) for all operations
-
-#### 2. LFU (Least Frequently Used)
-- Removes items with the lowest access frequency
-- Better for workloads with strong frequency patterns
-- Uses a min-heap for efficient frequency tracking
-- Time complexity: O(log n) for eviction
-
-#### 3. TTL (Time-To-Live)
-- Removes items based on expiration time
-- Evicts items with the earliest expiry first
-- Ideal for time-sensitive data
-- Automatic clean-up of expired items
-
-#### 4. Random
-- Removes random items when capacity is reached
-- Fastest eviction strategy
-- Useful when no particular access pattern exists
-- O(1) eviction time
-
-### Data Compression
-
-Automatic GZIP compression with the following features:
-
-- **Threshold-based**: Only compresses values larger than configured threshold (default: 1KB)
-- **Configurable level**: Compression level 1-9 (default: 6, balanced speed/ratio)
-- **Transparent**: Automatic compression on set, decompression on get
-- **Statistics**: Tracks compression ratios in metrics
-- **Memory efficient**: Reduces memory footprint for large values
-
-### Memory Management
-
-Advanced memory management with multiple constraints:
-
-#### Size-Based Limits
-- **max_size_bytes**: Total cache size limit
-- **Automatic eviction**: When adding new items would exceed limit
-- **Real-time tracking**: Current size updated on every operation
-
-#### Item-Based Limits
-- **max_items**: Maximum number of cached items
-- **Prevents memory fragmentation**: Limits total object count
-- **Fast enforcement**: O(1) item count checking
-
-#### Memory Threshold Monitoring
-- **Runtime monitoring**: Tracks Go runtime memory statistics
-- **Automatic clean-up**: Triggers eviction at configurable memory usage
-- **GC integration**: Works with Go garbage collector
-
-### Consistency Levels 
-
-#### ONE (Fastest)
-- **Write**: Succeeds when written to one replica
-- **Read**: Returns data from first available replica
-- **Latency**: Lowest latency, highest performance
-- **Consistency**: Eventual consistency
-- **Use case**: High-performance caching, session storage
-
-#### QUORUM (Balanced)
-- **Write**: Succeeds when written to majority of replicas
-- **Read**: Returns data confirmed by majority
-- **Latency**: Moderate latency
-- **Consistency**: Strong consistency for most operations
-- **Use case**: General-purpose distributed caching
-
-#### ALL (Strongest)
-- **Write**: Succeeds only when written to all replicas
-- **Read**: Confirms data from all available replicas
-- **Latency**: Highest latency
-- **Consistency**: Strongest consistency guarantee
-- **Use case**: Critical data requiring maximum consistency
-
-## 5. Command Examples
-
-### Core Operations
-
-#### Set Key-Value Pair
-
-```bash
-curl -X POST http://localhost:8080/set \
-  -H "Content-Type: application/json" \
-  -H "X-Consistency-Level: QUORUM" \
-  -d '{"key": "user:123", "value": "John Doe", "ttl": 3600}'
+```sh
+./cache-server -port 127.0.0.1:18081 -peers http://127.0.0.1:18080,http://127.0.0.1:18082
 ```
 
-#### Get Value by Key
-
-```bash
-curl "http://localhost:8080/get?key=user:123" \
-  -H "X-Consistency-Level: QUORUM"
+```sh
+./cache-server -port 127.0.0.1:18082 -peers http://127.0.0.1:18080,http://127.0.0.1:18081
 ```
 
-### Monitoring & Health
+Run this check with all three processes up. Then stop port 18082, wait about 12 seconds for health checks, and repeat.
 
-#### Health Check
-
-```bash
-curl http://localhost:8080/health
+```sh
+for level in ONE QUORUM ALL; do
+  curl -sS -o /dev/null -w "$level %{http_code}\n" \
+    -H "X-Consistency-Level: $level" -H 'Content-Type: application/json' \
+    -d "{\"key\":\"test-$level\",\"value\":\"ok\",\"ttl\":60}" \
+    http://127.0.0.1:18080/set
+done
 ```
 
-#### Cache Statistics
+| Write level | Acknowledgements required | 3 online | 2 online | 1 online |
+| --- | --- | --- | --- | --- |
+| `ONE` (default) | Coordinator only | 200 | 200 | 200 |
+| `QUORUM` | More than half of configured nodes | 200 | 200 | 503 |
+| `ALL` | Every configured node | 200 | 503 | 503 |
 
-```bash
-curl http://localhost:8080/stats
+**A 503 can leave partial writes.** The coordinator stores the value locally before contacting replicas. It returns once enough acknowledgements arrive or the threshold becomes impossible. A timeout never counts as an acknowledgement. A slow or newly unreachable forwarding target can also cause a 503 before health checks update.
+
+## How requests travel
+
+1. A consistent hash ring with virtual nodes selects candidates for the key. A request can forward once to a coordinator.
+2. The coordinator sends a copy to every configured peer. The requested write level determines when it can respond. A failed peer still counts toward the size of the cluster.
+3. Each process manages its own TTLs, compression and LRU eviction. A read can return a local copy or a peer's response.
+
+Write acknowledgements do not guarantee fresh reads or durability. There is no read quorum, conflict resolution, automatic repair after rejoining, or consensus-backed ordering. Discovery and write-ahead-log compaction are unfinished. The server uses static peers and in-memory defaults.
+
+## Inspect and test
+
+| Request | Result |
+| --- | --- |
+| `GET /health` | Process health, cache stats and healthy node count |
+| `GET /stats` | Cache hits, misses, size and evictions |
+| `GET /metrics` and `GET /metrics/json` | Text and JSON metrics |
+| `GET /cluster/status` | Experimental membership and election state |
+
+```sh
+go test -race ./...
+go vet ./...
+go run ./cmd/benchmark -url http://127.0.0.1:18080 -c 10 -d 10s
 ```
 
-#### Prometheus Metrics
-
-```bash
-curl http://localhost:8080/metrics
-```
-
-#### Detailed JSON Metrics
-
-```bash
-curl http://localhost:8080/metrics/json
-```
-
-### Cluster Management
-
-#### Cluster Status
-
-```bash
-curl http://localhost:8080/cluster/status
-```
-
-### Benchmarking
-
-#### Run Default Benchmark
-
-```bash
-go run cmd/benchmark/main.go
-```
-
-#### Custom Benchmark
-
-```bash
-go run cmd/benchmark/main.go \
-  -url http://localhost:8080 \
-  -c 50 \
-  -d 60s \
-  -keys 10000 \
-  -size 500 \
-  -read 0.8
-```
+Run the benchmark against a local process with disposable data. The [HTTP tests](src/server_test.go) exercise failures, timeouts, duplicates, redirects and concurrent requests. Start with [request handling](src/server.go), [cache storage](src/cache.go) and [the hash ring](src/hash.go) to follow a write.

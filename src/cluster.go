@@ -161,7 +161,7 @@ func (cm *ClusterManager) startElectionProcess() {
 	for {
 		select {
 		case <-ticker.C:
-			if !cm.isLeader && cm.shouldStartElection() {
+			if !cm.IsLeader() && cm.shouldStartElection() {
 				go cm.startElection()
 			}
 		case <-cm.stopChan:
@@ -203,9 +203,10 @@ func (cm *ClusterManager) startElection() {
 
 	// Request votes from peers
 	votes := 1 // Self vote
-	requiredVotes := (len(cm.peers) / 2) + 1
+	peers := cm.GetClusterState().Nodes
+	requiredVotes := (len(peers) / 2) + 1
 
-	for peerID, peer := range cm.peers {
+	for peerID, peer := range peers {
 		if peerID != cm.nodeID && peer.IsHealthy {
 			go func(peerID, peerAddr string) {
 				if cm.requestVote(peerID, peerAddr, currentTerm) {
@@ -292,7 +293,7 @@ func (cm *ClusterManager) sendHeartbeats() {
 	for {
 		select {
 		case <-ticker.C:
-			if !cm.isLeader {
+			if !cm.IsLeader() {
 				return
 			}
 			cm.broadcastHeartbeat()

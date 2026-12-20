@@ -3,8 +3,8 @@ package main
 import (
 	"context"
 	"flag"
-	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -30,8 +30,7 @@ func main() {
 	// Load configuration
 	config, err := src.LoadConfig(configFile)
 	if err != nil {
-		log.Printf("Failed to load config: %v, using defaults", err)
-		config = src.DefaultConfig()
+		log.Fatalf("Cannot load configuration: %v", err)
 	}
 
 	// Override config with command line flags
@@ -54,7 +53,10 @@ func main() {
 	peerList = append(peerList, "self")
 
 	// Create cache server
-	cs := src.NewCacheServer(peerList)
+	if config.Cluster.NodeID == "" {
+		config.Cluster.NodeID = "http://" + config.Server.Port
+	}
+	cs := src.NewCacheServerWithID(peerList, config.Cluster.NodeID)
 
 	// Setup HTTP routes
 	http.HandleFunc("/set", cs.SecureSetHandler)
@@ -67,50 +69,33 @@ func main() {
 	http.HandleFunc("/cluster/vote", cs.ClusterVoteHandler)
 	http.HandleFunc("/cluster/heartbeat", cs.ClusterHeartbeatHandler)
 
-	// Setup graceful shutdown
-	c := make(chan os.Signal, 1)
-	signal.Notify(c, os.Interrupt, syscall.SIGTERM)
-
-	// Start server in goroutine
-	go func() {
-		log.Printf("Starting cache server on %s with %d peers", config.Server.Port, len(peerList)-1)
-		log.Printf("Node ID: %s", config.Cluster.NodeID)
-		log.Printf("Cache config: MaxSize=%d bytes, MaxItems=%d, EvictionPolicy=%s",
-			config.Cache.MaxSize, config.Cache.MaxItems, config.Cache.EvictionPolicy)
-
-		server := &http.Server{
-			Addr:           config.Server.Port,
-			ReadTimeout:    config.Server.ReadTimeout,
-			WriteTimeout:   config.Server.WriteTimeout,
-			MaxHeaderBytes: config.Server.MaxHeaderBytes,
+	// Bind first so a busy port causes a nonzero exit rather than a false start.
+	listener, err := net.Listen("tcp", config.Server.Port)
+	if err != nil {
+		log.Fatal(err)
+	}
+	server := &http.Server{
+		Addr: config.Server.Port, ReadTimeout: config.Server.ReadTimeout,
+		WriteTimeout: config.Server.WriteTimeout, MaxHeaderBytes: config.Server.MaxHeaderBytes,
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- server.Serve(listener) }()
+	log.Printf("Listening on %s with %d configured peers", listener.Addr(), len(peerList)-1)
+	select {
+	case err := <-serveDone:
+		if err != http.ErrServerClosed {
+			log.Fatalf("Cache server stopped: %v", err)
 		}
-
-		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Printf("Server error: %v", err)
-		}
-	}()
-
-	// Print startup banner
-	fmt.Println("\n=== Distributed Cache Server ===")
-	fmt.Printf("Port: %s\n", config.Server.Port)
-	fmt.Printf("Peers: %v\n", peerList)
-	fmt.Printf("Virtual Nodes: %d\n", config.Cluster.VirtualNodes)
-	fmt.Printf("Replication Factor: %d\n", config.Cluster.ReplicationFactor)
-	fmt.Printf("Consistency Level: %s\n", config.Cluster.ConsistencyLevel)
-	fmt.Println("==================================\n")
-
-	// Wait for shutdown signal
-	<-c
-	log.Println("\nShutting down server...")
-
-	// Graceful shutdown with timeout
+		return
+	case <-ctx.Done():
+		stop()
+	}
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-
-	server := &http.Server{Addr: config.Server.Port}
 	if err := server.Shutdown(shutdownCtx); err != nil {
-		log.Printf("Server shutdown error: %v", err)
+		log.Fatalf("Graceful shutdown failed: %v", err)
 	}
-
 	log.Println("Server stopped")
 }
