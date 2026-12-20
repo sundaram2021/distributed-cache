@@ -5,12 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"log"
 	"math"
 	"net/http"
-	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -133,6 +131,7 @@ func newCacheServer(peers []string, id string) *CacheServer {
 
 	// Initialize cluster manager
 	cs.cluster = NewClusterManager(config.Cluster.NodeID, &config.Cluster)
+	cs.cluster.client = cs.writeClient
 
 	// The CLI includes "self". Count it and each distinct endpoint exactly once.
 	seen := make(map[string]bool)
@@ -399,69 +398,37 @@ func (cs *CacheServer) replicateSet(ctx context.Context, data []byte, level Cons
 }
 
 func (cs *CacheServer) GetHandler(w http.ResponseWriter, r *http.Request) {
-	// Rate limiting
-	if !cs.rateLimiter.Allow() {
-		http.Error(w, "Rate limit exceeded", http.StatusTooManyRequests)
-		return
-	}
-
 	start := time.Now()
-	defer func() {
-		cs.metrics.RecordHTTPRequest(r.Method, "/get", time.Since(start), 200)
-	}()
-
-	key := r.URL.Query().Get("key")
-	consistencyLevel, _ := ParseConsistencyLevel(r.Header.Get(consistencyHeader))
-
-	targetNodes := cs.hash.GetNodes(key, cs.config.Cluster.ReplicationFactor)
-	if len(targetNodes) == 0 {
-		http.Error(w, "No available nodes", http.StatusServiceUnavailable)
+	status := http.StatusOK
+	defer func() { cs.metrics.RecordHTTPRequest(r.Method, "/get", time.Since(start), status) }()
+	if !cs.rateLimiter.Allow() {
+		status = http.StatusTooManyRequests
+		http.Error(w, "Rate limit exceeded", status)
 		return
 	}
-
-	// Check if current node has the data
-	// The peer names its own address "self", so hash rings may disagree.
-	// A second hop would risk bouncing a miss between nodes.
-	forwarded := r.Header.Get(forwardedGetHeader) == "true"
-	handleLocally := forwarded
-	for _, node := range targetNodes {
-		if node.Addr == "self" {
-			handleLocally = true
-			break
-		}
+	key := r.URL.Query().Get("key")
+	level, err := ParseConsistencyLevel(r.Header.Get(consistencyHeader))
+	if err != nil || len(key) > maxKeyBytes {
+		status = 400
+		http.Error(w, "Invalid consistency level or key", status)
+		return
 	}
-
-	// A known tombstone or expiry must not be turned into a stale read by
-	// forwarding a miss to a peer that has not yet received that revision.
-	cs.cache.mu.RLock()
-	dead := cs.cache.versions[key].dead()
-	cs.cache.mu.RUnlock()
-	if dead {
+	if r.Header.Get(forwardedGetHeader) == "true" {
+		level = ONE
+	}
+	value, _, ok, err := cs.Read(r.Context(), key, level)
+	if err != nil {
+		status = 503
+		http.Error(w, err.Error(), status)
+		return
+	}
+	if !ok {
+		status = 404
 		http.NotFound(w, r)
 		return
 	}
-	if handleLocally {
-		value, found := cs.cache.Get(key)
-		if !found {
-			// Try to get from replicas based on consistency level
-			if !forwarded && consistencyLevel != ONE {
-				value, found = cs.getFromReplicas(key, targetNodes)
-			}
-			if !found {
-				http.NotFound(w, r)
-				return
-			}
-		}
-		err := json.NewEncoder(w).Encode(map[string]string{"value": value})
-		if err != nil {
-			w.WriteHeader(http.StatusInternalServerError)
-			return
-		}
-	} else {
-		// Forward to primary node
-		primaryNode := targetNodes[0]
-		cs.forwardGetRequest(primaryNode, r, w)
-	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]string{"value": string(value)})
 }
 
 // Helper methods
@@ -477,61 +444,6 @@ func (cs *CacheServer) getRequiredSuccesses(level ConsistencyLevel) int {
 	default:
 		return 1
 	}
-}
-
-func (cs *CacheServer) forwardGetRequest(targetNode *Node, r *http.Request, w http.ResponseWriter) {
-	client := &http.Client{
-		Transport: &http.Transport{
-			MaxIdleConnsPerHost: 100,
-		},
-		Timeout: 5 * time.Second,
-	}
-
-	getURL := fmt.Sprintf("%s%s?%s", targetNode.Addr, r.URL.Path, r.URL.RawQuery)
-	req, err := http.NewRequest("GET", getURL, nil)
-	if err != nil {
-		log.Printf("Failed to create forward request: %v", err)
-		http.Error(w, "Forward request failed", http.StatusInternalServerError)
-		return
-	}
-
-	req.Header.Set(forwardedGetHeader, "true")
-	resp, err := client.Do(req)
-	if err != nil {
-		log.Printf("Failed to forward request to node %s: %v", targetNode.Addr, err)
-		http.Error(w, "Forward request failed", http.StatusServiceUnavailable)
-		return
-	}
-	defer resp.Body.Close()
-
-	// Copy response
-	w.WriteHeader(resp.StatusCode)
-	io.Copy(w, resp.Body)
-}
-
-func (cs *CacheServer) getFromReplicas(key string, nodes []*Node) (string, bool) {
-	// Try to get from other replica nodes
-	for _, node := range nodes {
-		if node.Addr != "self" {
-			client := &http.Client{Timeout: 2 * time.Second}
-			req, err := http.NewRequest(http.MethodGet, node.Addr+"/get?key="+url.QueryEscape(key), nil)
-			if err != nil {
-				continue
-			}
-			req.Header.Set(forwardedGetHeader, "true")
-			resp, err := client.Do(req)
-			if err == nil {
-				defer resp.Body.Close()
-				if resp.StatusCode == http.StatusOK {
-					var result map[string]string
-					if json.NewDecoder(resp.Body).Decode(&result) == nil {
-						return result["value"], true
-					}
-				}
-			}
-		}
-	}
-	return "", false
 }
 
 func (cs *CacheServer) startHealthMonitoring() {
@@ -551,8 +463,7 @@ func (cs *CacheServer) checkNodeHealth() {
 	for _, peer := range cs.peers {
 		if peer != "self" {
 			go func(peer string) {
-				client := &http.Client{Timeout: 3 * time.Second}
-				resp, err := client.Get(peer + "/health")
+				resp, err := cs.writeClient.Get(peer + "/health")
 				healthy := err == nil && resp.StatusCode == http.StatusOK
 				if resp != nil {
 					resp.Body.Close()
@@ -572,6 +483,18 @@ func (cs *CacheServer) HealthHandler(w http.ResponseWriter, r *http.Request) {
 		"timestamp": time.Now().Unix(),
 		"stats":     stats,
 		"nodes":     cs.hash.GetHealthyNodeCount(),
+	}
+	if pm := cs.cache.persistenceManager; pm != nil {
+		pm.mu.Lock()
+		if pm.walFile != nil {
+			if info, err := pm.walFile.Stat(); err == nil {
+				health["wal"] = map[string]any{"bytes": info.Size(), "compactions": pm.compactions, "compact_at": pm.compactAt}
+			}
+		}
+		if pm.failed != nil {
+			health["status"] = "storage_error"
+		}
+		pm.mu.Unlock()
 	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(health)

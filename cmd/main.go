@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"flag"
 	"log"
 	"net"
@@ -20,6 +21,18 @@ var peers string
 var configFile string
 var nodeID string
 
+func readToken(path string) string {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		log.Fatal(err)
+	}
+	token := strings.TrimSpace(string(b))
+	if token == "" || strings.ContainsAny(token, "\r\n") {
+		log.Fatal("token file must contain one nonempty line")
+	}
+	return token
+}
+
 func main() {
 	flag.StringVar(&port, "port", ":8080", "HTTP server port")
 	flag.StringVar(&peers, "peers", "", "Comma-separated list of peer addresses")
@@ -27,8 +40,14 @@ func main() {
 	flag.StringVar(&nodeID, "node-id", "", "Unique node identifier")
 	walDir := flag.String("wal-dir", "", "Enable a per-node write-ahead log in this directory")
 	respAddr := flag.String("resp", "", "Optional Redis-compatible bind address, e.g. 127.0.0.1:6379")
-	respConsistency := flag.String("resp-consistency", "ONE", "RESP write threshold (ONE, QUORUM, ALL)")
+	respConsistency := flag.String("resp-consistency", "ONE", "RESP read and write threshold (ONE, QUORUM, ALL)")
 	repairInterval := flag.Duration("repair-interval", 5*time.Second, "Peer version repair interval (0 disables)")
+	authFile := flag.String("auth-token-file", "", "Read a bearer token for HTTP and RESP from this file")
+	peerFile := flag.String("peer-token-file", "", "Read a distinct shared cluster token from this file")
+	certFile := flag.String("tls-cert", "", "Server certificate chain for HTTP and RESP")
+	keyFile := flag.String("tls-key", "", "Server private key for HTTP and RESP")
+	caFile := flag.String("tls-ca", "", "PEM roots for verifying HTTPS peer certificates")
+	compactBytes := flag.Int64("wal-compact-bytes", -1, "WAL compaction growth in bytes (default 10 MiB, 0 disables)")
 	flag.Parse()
 
 	// Load configuration
@@ -68,8 +87,35 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	if *respAddr != "" && config.Security.RequireAuth {
-		log.Fatal("RESP does not support authentication")
+	if *authFile != "" {
+		config.Security.AuthTokens = []string{readToken(*authFile)}
+		config.Security.RequireAuth = true
+	}
+	if *peerFile != "" {
+		config.Security.PeerToken = readToken(*peerFile)
+	}
+	if *certFile != "" {
+		config.Security.TLSCertFile = *certFile
+	}
+	if *keyFile != "" {
+		config.Security.TLSKeyFile = *keyFile
+	}
+	if *caFile != "" {
+		config.Security.TLSCAFile = *caFile
+	}
+	if *compactBytes < -1 {
+		log.Fatal("wal-compact-bytes must be nonnegative")
+	}
+	if *compactBytes >= 0 {
+		config.Persistence.CompactionSize = *compactBytes
+	}
+	var serverTLS *tls.Config
+	if config.Security.TLSCertFile != "" || config.Security.TLSKeyFile != "" {
+		cert, err := tls.LoadX509KeyPair(config.Security.TLSCertFile, config.Security.TLSKeyFile)
+		if err != nil {
+			log.Fatal(err)
+		}
+		serverTLS = &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}}
 	}
 	// Bind sockets before opening storage, so an accidental duplicate launch
 	// on the same ports never touches an active log.
@@ -84,27 +130,21 @@ func main() {
 			log.Fatal(err)
 		}
 	}
-	cs, err := src.OpenCacheServer(peerList, config.Cluster.NodeID, config.Persistence, *repairInterval)
+	if serverTLS != nil {
+		listener = tls.NewListener(listener, serverTLS)
+		if resp != nil {
+			resp = tls.NewListener(resp, serverTLS)
+		}
+	}
+	cs, err := src.OpenCacheServerWithSecurity(peerList, config.Cluster.NodeID, config.Persistence, *repairInterval, config.Security)
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer cs.Close()
 
-	// Setup HTTP routes
-	http.HandleFunc("/set", cs.SecureSetHandler)
-	http.HandleFunc("/get", cs.SecureGetHandler)
-	http.HandleFunc("/delete", cs.DeleteHandler)
-	http.HandleFunc("/internal/repair", cs.RepairHandler)
-	http.HandleFunc("/health", cs.HealthHandler)
-	http.HandleFunc("/stats", cs.StatsHandler)
-	http.HandleFunc("/metrics", cs.MetricsHandler)
-	http.HandleFunc("/metrics/json", cs.DetailedMetricsHandler)
-	http.HandleFunc("/cluster/status", cs.ClusterStatusHandler)
-	http.HandleFunc("/cluster/vote", cs.ClusterVoteHandler)
-	http.HandleFunc("/cluster/heartbeat", cs.ClusterHeartbeatHandler)
-
 	server := &http.Server{
-		Addr: config.Server.Port, ReadTimeout: config.Server.ReadTimeout,
+		Handler: cs.Handler(),
+		Addr:    config.Server.Port, ReadTimeout: config.Server.ReadTimeout,
 		WriteTimeout: config.Server.WriteTimeout, MaxHeaderBytes: config.Server.MaxHeaderBytes,
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

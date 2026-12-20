@@ -14,6 +14,10 @@ import (
 // OpenCacheServer completes recovery before exposing a node or starting
 // health checks. WALDir must belong to exactly one running server.
 func OpenCacheServer(peers []string, id string, persistence PersistenceConfig, interval time.Duration) (*CacheServer, error) {
+	return OpenCacheServerWithSecurity(peers, id, persistence, interval, SecurityConfig{})
+}
+
+func OpenCacheServerWithSecurity(peers []string, id string, persistence PersistenceConfig, interval time.Duration, security SecurityConfig) (*CacheServer, error) {
 	if interval < 0 {
 		return nil, errors.New("negative repair interval")
 	}
@@ -21,6 +25,10 @@ func OpenCacheServer(peers []string, id string, persistence PersistenceConfig, i
 		return nil, errors.New("node ID too long")
 	}
 	cs := newCacheServer(peers, id)
+	if err := cs.configureSecurity(security); err != nil {
+		cs.Close()
+		return nil, err
+	}
 	pm, err := NewPersistenceManager(&persistence)
 	if err != nil {
 		cs.Close()
@@ -68,6 +76,7 @@ func (cs *CacheServer) Close() {
 		cs.cancel()
 		cs.cluster.Stop()
 		cs.background.Wait()
+		cs.writeClient.CloseIdleConnections()
 		cs.cache.Stop()
 	})
 }

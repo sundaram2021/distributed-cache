@@ -111,11 +111,13 @@ func readRESP(reader *bufio.Reader) ([]string, error) {
 }
 
 type respSession struct {
-	cs    *CacheServer
-	ctx   context.Context
-	level ConsistencyLevel
-	w     *bufio.Writer
-	resp3 bool
+	cs            *CacheServer
+	ctx           context.Context
+	level         ConsistencyLevel
+	w             *bufio.Writer
+	resp3         bool
+	authenticated bool
+	clientName    string
 }
 
 func (s *respSession) line(v string)   { s.w.WriteString(v + "\r\n") }
@@ -128,18 +130,46 @@ func (s *respSession) null() {
 		s.line("$-1")
 	}
 }
+
+const readFailure = "-TRYAGAIN required replicas unavailable"
+
 func (s *respSession) read(key string) {
-	if v, ok := s.cs.cache.Get(key); ok {
-		s.bulk(v)
+	v, _, found, err := s.cs.Read(s.ctx, key, s.level)
+	if err != nil {
+		s.line(readFailure)
+		return
+	}
+	s.optional(v, found)
+}
+
+func (s *respSession) optional(value []byte, found bool) {
+	if found {
+		s.bulk(string(value))
 	} else {
 		s.null()
 	}
 }
 
+// Refresh locally before a conditional or read-modify-write operation.
+// The actual mutation is serialized with other local writes, but this
+// does not exclude concurrent writers on different coordinators.
+func (s *respSession) refresh(key string) bool {
+	if s.level == ONE || len(s.cs.peers) <= 1 {
+		return true
+	}
+	if _, _, _, err := s.cs.Read(s.ctx, key, s.level); err != nil {
+		s.line(readFailure)
+		return false
+	}
+	return true
+}
+
 func (s *respSession) change(key string, fn mutation) (record, bool, bool) {
 	r, existed, err := s.cs.coordinate(s.ctx, key, fn, s.level)
 	if err != nil {
-		if errors.Is(err, errNumber) {
+		if errors.Is(err, errSpan) {
+			s.line("-ERR string exceeds maximum size")
+		} else if errors.Is(err, errNumber) {
 			s.line("-ERR value is not an integer or out of range")
 		} else if errors.Is(err, errOverflow) {
 			s.line("-ERR increment or decrement would overflow")
@@ -166,62 +196,13 @@ func deadline(text string, unit time.Duration) (int64, error) {
 	return now + n*int64(unit), nil
 }
 
-func (s *respSession) set(args []string) {
-	if len(args) < 3 || len(args[2]) > maxValueBytes {
-		s.line(syntax)
-		return
-	}
-	var expires int64
-	var condition string
-	for i := 3; i < len(args); i++ {
-		opt := strings.ToUpper(args[i])
-		switch opt {
-		case "EX", "PX":
-			if i+1 >= len(args) || expires != 0 {
-				s.line(syntax)
-				return
-			}
-			i++
-			unit := time.Second
-			if opt == "PX" {
-				unit = time.Millisecond
-			}
-			var err error
-			expires, err = deadline(args[i], unit)
-			if err != nil || expires < 0 {
-				s.line(badExpiry)
-				return
-			}
-		case "NX", "XX":
-			if condition != "" {
-				s.line(syntax)
-				return
-			}
-			condition = opt
-		default:
-			s.line(syntax)
-			return
-		}
-	}
-	r, _, ok := s.change(args[1], func(prev record, exists bool) (record, bool, error) {
-		if (condition == "NX" && exists) || (condition == "XX" && !exists) {
-			return record{}, false, nil
-		}
-		return replaceValue([]byte(args[2]), expires)(prev, exists)
-	})
-	if ok {
-		if r.Version.Tick == 0 {
-			s.null()
-		} else {
-			s.line("+OK")
-		}
-	}
-}
-
 var errNumber = errors.New("invalid integer")
 var errOverflow = errors.New("integer overflow")
 
 func (s *respSession) increment(key string, delta int64) {
+	if !s.refresh(key) {
+		return
+	}
 	var next int64
 	_, _, ok := s.change(key, func(r record, exists bool) (record, bool, error) {
 		var n int64
@@ -253,11 +234,17 @@ func (s *respSession) execute(a []string) bool {
 		s.line("-ERR rate limit exceeded")
 		return false
 	}
+	if s.cs.RequiresAuth() && !s.authenticated && cmd != "AUTH" && cmd != "HELLO" && cmd != "QUIT" {
+		s.line(noAuth)
+		return false
+	}
 	if len(a) > 1 && len(a[1]) > maxKeyBytes && cmd != "PING" && cmd != "ECHO" {
 		s.line("-ERR key too long")
 		return false
 	}
 	switch cmd {
+	case "AUTH":
+		s.auth(a[1:])
 	case "PING", "ECHO":
 		if len(a) == 1 && cmd == "PING" {
 			s.line("+PONG")
@@ -270,12 +257,8 @@ func (s *respSession) execute(a []string) bool {
 		s.line("+OK")
 		return true
 	case "HELLO":
-		if len(a) > 2 || (len(a) == 2 && a[1] != "2" && a[1] != "3") {
-			s.line("-NOPROTO unsupported protocol version")
+		if !s.hello(a[1:]) {
 			break
-		}
-		if len(a) == 2 {
-			s.resp3 = a[1] == "3"
 		}
 		proto := int64(2)
 		if s.resp3 {
@@ -297,7 +280,12 @@ func (s *respSession) execute(a []string) bool {
 		s.bulk("modules")
 		s.line("*0")
 	case "CLIENT":
-		if len(a) == 4 && strings.EqualFold(a[1], "SETINFO") {
+		if len(a) == 3 && strings.EqualFold(a[1], "SETNAME") && validClientName(a[2]) {
+			s.clientName = a[2]
+			s.line("+OK")
+		} else if len(a) == 2 && strings.EqualFold(a[1], "GETNAME") {
+			s.optional([]byte(s.clientName), s.clientName != "")
+		} else if len(a) == 4 && strings.EqualFold(a[1], "SETINFO") {
 			s.line("+OK")
 		} else {
 			s.line("-ERR unsupported CLIENT command")
@@ -314,7 +302,7 @@ func (s *respSession) execute(a []string) bool {
 		} else {
 			s.line(syntax)
 		}
-	case "MGET", "DEL", "EXISTS":
+	case "MGET", "DEL", "EXISTS", "UNLINK":
 		if len(a) < 2 {
 			s.line(syntax)
 			break
@@ -334,7 +322,7 @@ func (s *respSession) execute(a []string) bool {
 		}
 		count := int64(0)
 		for _, k := range a[1:] {
-			if cmd == "DEL" {
+			if cmd == "DEL" || cmd == "UNLINK" {
 				_, exists, ok := s.change(k, deleteValue)
 				if !ok {
 					return false
@@ -342,13 +330,22 @@ func (s *respSession) execute(a []string) bool {
 				if exists {
 					count++
 				}
-			} else if _, ok := s.cs.cache.Get(k); ok {
+			} else if _, _, exists, err := s.cs.Read(s.ctx, k, s.level); err != nil {
+				s.line(readFailure)
+				return false
+			} else if exists {
 				count++
 			}
 		}
 		s.integer(count)
-	case "SET":
+	case "SET", "SETNX", "GETSET":
 		s.set(a)
+	case "STRLEN", "GETRANGE", "TYPE", "SUBSTR":
+		s.inspectString(cmd, a)
+	case "APPEND", "SETRANGE":
+		s.writeRange(cmd, a)
+	case "GETDEL", "GETEX":
+		s.readChange(cmd, a)
 	case "SETEX", "PSETEX":
 		if len(a) != 4 {
 			s.line(syntax)
@@ -359,67 +356,10 @@ func (s *respSession) execute(a []string) bool {
 			mode = "PX"
 		}
 		s.set([]string{"SET", a[1], a[3], mode, a[2]})
-	case "TTL", "PTTL":
-		if len(a) != 2 {
-			s.line(syntax)
-			break
-		}
-		s.cs.cache.mu.RLock()
-		m := s.cs.cache.versions[a[1]]
-		exists := s.cs.cache.items[a[1]] != nil && !m.dead()
-		s.cs.cache.mu.RUnlock()
-		if !exists {
-			s.integer(-2)
-		} else if m.ExpiresAt == 0 {
-			s.integer(-1)
-		} else {
-			left := max(int64(0), m.ExpiresAt-time.Now().UnixNano())
-			if cmd == "TTL" {
-				s.integer((left + int64(time.Second/2)) / int64(time.Second))
-			} else {
-				s.integer(left / int64(time.Millisecond))
-			}
-		}
-	case "EXPIRE", "PEXPIRE", "PERSIST":
-		var expiry int64
-		if cmd == "PERSIST" {
-			if len(a) != 2 {
-				s.line(syntax)
-				break
-			}
-		} else {
-			if len(a) != 3 {
-				s.line(syntax)
-				break
-			}
-			unit := time.Second
-			if cmd == "PEXPIRE" {
-				unit = time.Millisecond
-			}
-			var err error
-			expiry, err = deadline(a[2], unit)
-			if err != nil {
-				s.line(badExpiry)
-				break
-			}
-		}
-		r, _, ok := s.change(a[1], func(current record, exists bool) (record, bool, error) {
-			if !exists || (cmd == "PERSIST" && current.ExpiresAt == 0) {
-				return record{}, false, nil
-			}
-			if expiry < 0 {
-				return deleteValue(current, true)
-			}
-			current.ExpiresAt = expiry
-			return current, true, nil
-		})
-		if ok {
-			if r.Version.Tick != 0 {
-				s.integer(1)
-			} else {
-				s.integer(0)
-			}
-		}
+	case "TTL", "PTTL", "EXPIRETIME", "PEXPIRETIME":
+		s.ttl(cmd, a)
+	case "EXPIRE", "PEXPIRE", "EXPIREAT", "PEXPIREAT", "PERSIST":
+		s.expire(cmd, a)
 	case "INCR", "DECR", "INCRBY", "DECRBY":
 		delta := int64(1)
 		if strings.HasSuffix(cmd, "BY") {

@@ -28,10 +28,13 @@ const walMagic = "DCACHE-1\n"
 const maxFrame = 12 << 20
 
 type PersistenceManager struct {
-	mu      sync.Mutex
-	walFile *os.File
-	config  PersistenceConfig
-	failed  error
+	mu          sync.Mutex
+	walFile     *os.File
+	lock        *os.File
+	compactAt   int64
+	compactions uint64
+	config      PersistenceConfig
+	failed      error
 }
 
 func NewPersistenceManager(cfg *PersistenceConfig) (*PersistenceManager, error) {
@@ -44,13 +47,31 @@ func NewPersistenceManager(cfg *PersistenceConfig) (*PersistenceManager, error) 
 	if err := os.MkdirAll(cfg.WALDir, 0700); err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(filepath.Join(cfg.WALDir, "cache.wal"), os.O_CREATE|os.O_RDWR|os.O_APPEND, 0600)
+	if cfg.CompactionSize < 0 {
+		return nil, errors.New("negative WAL compaction size")
+	}
+	lock, err := acquireWALLock(filepath.Join(cfg.WALDir, "cache.lock"))
 	if err != nil {
+		return nil, fmt.Errorf("cannot acquire exclusive WAL directory lock: %w", err)
+	}
+	// A previous process may have stopped before replacing the WAL. Its
+	// staging file is disposable only after acquiring exclusive ownership.
+	if err := os.Remove(filepath.Join(cfg.WALDir, ".cache.wal.compacting")); err != nil && !errors.Is(err, os.ErrNotExist) {
+		lock.Close()
 		return nil, err
 	}
-	pm := &PersistenceManager{walFile: f, config: *cfg}
+	f, err := os.OpenFile(filepath.Join(cfg.WALDir, "cache.wal"), os.O_CREATE|os.O_RDWR|os.O_APPEND, 0600)
+	if err != nil {
+		lock.Close()
+		return nil, err
+	}
+	pm := &PersistenceManager{walFile: f, config: *cfg, lock: lock, compactAt: cfg.CompactionSize}
 	if err := initializeLog(f); err != nil {
-		f.Close()
+		pm.Close()
+		return nil, err
+	}
+	if err := syncWALDir(cfg.WALDir); err != nil {
+		pm.Close()
 		return nil, err
 	}
 	return pm, nil
@@ -109,6 +130,20 @@ func (pm *PersistenceManager) append(r record) error {
 	}
 	if pm.walFile == nil {
 		return os.ErrClosed
+	}
+	// Compact before writing the next frame so a failed compaction never
+	// creates a write that appears to have failed but replays on restart.
+	if pm.compactAt > 0 {
+		info, err := pm.walFile.Stat()
+		if err != nil {
+			return err
+		}
+		if info.Size() >= pm.compactAt {
+			if err := pm.compactLocked(); err != nil {
+				pm.failed = err
+				return err
+			}
+		}
 	}
 	if err := writeFrame(pm.walFile, r); err != nil {
 		pm.failed = err
@@ -201,6 +236,9 @@ func (pm *PersistenceManager) scan(visit func(record) error) error {
 	if err := f.Truncate(offset); err != nil {
 		return err
 	}
+	if _, err := f.Seek(0, io.SeekEnd); err != nil {
+		return err
+	}
 	return f.Sync()
 }
 
@@ -232,7 +270,7 @@ func (pm *PersistenceManager) Close() error {
 	}
 	err := pm.walFile.Close()
 	pm.walFile = nil
-	return errors.Join(pm.failed, err)
+	return errors.Join(pm.failed, err, pm.lock.Close())
 }
 
 // CreateSnapshot writes the current records as a standalone recovery log.
@@ -264,8 +302,8 @@ func (pm *PersistenceManager) CreateSnapshot(c *Cache) error {
 	return f.Sync()
 }
 
-// CompactWAL retains the latest record for each key including deletion
-// fences. This opt-in operation temporarily needs memory for all live keys.
+// CompactWAL copies the latest revision per key, including expiry and
+// delete fences. Writers serialize with compaction under the same lock.
 func (pm *PersistenceManager) CompactWAL() error {
 	if pm == nil {
 		return nil
@@ -275,45 +313,75 @@ func (pm *PersistenceManager) CompactWAL() error {
 	if pm.failed != nil {
 		return pm.failed
 	}
-	latest := make(map[string]record)
+	return pm.compactLocked()
+}
+
+func (pm *PersistenceManager) compactLocked() error {
+	// Two passes retain only a key/version index and one decoded frame.
+	// Preserve write order, which matters for capacity eviction on restart.
+	type position struct {
+		ver version
+		seq uint64
+	}
+	latest := make(map[string]position)
+	var seq uint64
 	if err := pm.scan(func(r record) error {
+		seq++
 		key := string(r.Key)
-		if r.Version.compare(latest[key].Version) > 0 {
-			if r.dead() {
-				r.Value = nil
-			}
-			latest[key] = r
+		if r.Version.compare(latest[key].ver) >= 0 {
+			latest[key] = position{r.Version, seq}
 		}
 		return nil
 	}); err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(pm.config.WALDir, ".compact-*")
+	name := filepath.Join(pm.config.WALDir, ".cache.wal.compacting")
+	f, err := os.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_APPEND|os.O_RDWR, 0600)
 	if err != nil {
 		return err
 	}
 	defer func() {
 		if f != pm.walFile {
 			f.Close()
-			os.Remove(f.Name())
+			os.Remove(name)
 		}
 	}()
 	if err := initializeLog(f); err != nil {
 		return err
 	}
-	for _, r := range latest {
-		if err := writeFrame(f, r); err != nil {
-			return err
+	seq = 0
+	if err := pm.scan(func(r record) error {
+		seq++
+		if latest[string(r.Key)].seq != seq {
+			return nil
 		}
+		if r.dead() {
+			r.Value = nil
+			r.Deleted = true
+		}
+		return writeFrame(f, r)
+	}); err != nil {
+		return err
 	}
 	if err := f.Sync(); err != nil {
 		return err
 	}
-	path := filepath.Join(pm.config.WALDir, "cache.wal")
-	if err := os.Rename(f.Name(), path); err != nil {
+	info, err := f.Stat()
+	if err != nil {
 		return err
 	}
-	old := pm.walFile
-	pm.walFile = f
-	return old.Close()
+	pm.walFile, err = replaceWAL(pm.walFile, f, filepath.Join(pm.config.WALDir, "cache.wal"))
+	if err != nil {
+		return err
+	}
+	if err := syncWALDir(pm.config.WALDir); err != nil {
+		return err
+	}
+	pm.compactions++
+	// Trigger on growth beyond the compacted live set. A node whose live
+	// records exceed the threshold must not rewrite them on every append.
+	if pm.config.CompactionSize > 0 {
+		pm.compactAt = info.Size() + pm.config.CompactionSize
+	}
+	return nil
 }

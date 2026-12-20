@@ -12,6 +12,7 @@ import (
 
 // ClusterManager handles cluster membership and leader election
 type ClusterManager struct {
+	client            *http.Client
 	nodeID            string
 	peers             map[string]*ClusterNode
 	isLeader          bool
@@ -47,6 +48,7 @@ type ClusterState struct {
 // NewClusterManager creates a new cluster manager
 func NewClusterManager(nodeID string, config *ClusterConfig) *ClusterManager {
 	cm := &ClusterManager{
+		client:            &http.Client{Timeout: 2 * time.Second},
 		nodeID:            nodeID,
 		peers:             make(map[string]*ClusterNode),
 		isLeader:          false,
@@ -238,7 +240,7 @@ func (cm *ClusterManager) requestVote(peerID, peerAddr string, term int64) bool 
 		return false
 	}
 
-	client := &http.Client{Timeout: 2 * time.Second}
+	client := cm.client
 	voteReq := map[string]interface{}{
 		"candidate_id": cm.nodeID,
 		"term":         term,
@@ -316,7 +318,7 @@ func (cm *ClusterManager) broadcastHeartbeat() {
 	for peerID, peer := range peers {
 		if peerID != cm.nodeID && peer.Address != "self" {
 			go func(peerID, peerAddr string) {
-				client := &http.Client{Timeout: 2 * time.Second}
+				client := cm.client
 				heartbeat := map[string]interface{}{
 					"leader_id": cm.nodeID,
 					"term":      currentTerm,

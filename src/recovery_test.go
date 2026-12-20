@@ -245,6 +245,12 @@ func TestHTTPDeleteAndNoStaleFallback(t *testing.T) {
 	req.Header.Set(consistencyHeader, "QUORUM")
 	w = httptest.NewRecorder()
 	cs.GetHandler(w, req)
+	if w.Code != 503 {
+		t.Errorf("unavailable quorum should fail, got %d", w.Code)
+	}
+	req.Header.Set(consistencyHeader, "ONE")
+	w = httptest.NewRecorder()
+	cs.GetHandler(w, req)
 	if w.Code != 404 {
 		t.Errorf("stale replica revived local delete, got %d", w.Code)
 	}

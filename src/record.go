@@ -111,6 +111,10 @@ func (c *Cache) applyReplica(r record) error {
 	case -1:
 		return errStale
 	case 0:
+		// An equal-version read repair can rehydrate a capacity eviction.
+		if c.items[string(r.Key)] == nil && !r.dead() {
+			return c.installLocked(r, false)
+		}
 		return nil
 	}
 	return c.installLocked(r, true)

@@ -69,6 +69,8 @@ type PersistenceConfig struct {
 }
 
 type SecurityConfig struct {
+	TLSCAFile        string   `json:"tls_ca_file"`
+	PeerToken        string   `json:"-"`
 	Enabled          bool     `json:"enabled"`
 	TLSCertFile      string   `json:"tls_cert_file"`
 	TLSKeyFile       string   `json:"tls_key_file"`

@@ -103,8 +103,8 @@ func (sm *SecurityManager) ValidateAPIKey(key string) ([]string, bool) {
 		return []string{"read", "write"}, true
 	}
 
-	sm.mu.RLock()
-	defer sm.mu.RUnlock()
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
 
 	apiKey, exists := sm.apiKeys[key]
 	if !exists || !apiKey.Enabled {
