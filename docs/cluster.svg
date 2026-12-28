@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1120" height="218" viewBox="0 0 1120 218" role="img" aria-labelledby="title desc">
+  <title id="title">Distributed Cache</title>
+  <desc id="desc">One Go binary serves HTTP and Redis clients. In a three-node Raft cluster the leader replicates writes to two followers.</desc>
+  <defs>
+    <linearGradient id="background" x2="1" y2="0.3">
+      <stop stop-color="#0b172b"/><stop offset="1" stop-color="#142d54"/>
+    </linearGradient>
+    <pattern id="grid" width="17" height="17" patternUnits="userSpaceOnUse">
+      <circle cx="1" cy="1" r=".95" fill="#779fde" opacity=".35"/>
+    </pattern>
+    <linearGradient id="fade">
+      <stop stop-color="white" stop-opacity="0"/><stop offset=".64" stop-color="white"/>
+    </linearGradient>
+    <mask id="right"><rect x="420" width="700" height="218" fill="url(#fade)"/></mask>
+    <linearGradient id="top" x1="0" x2="1" y1="0" y2="1">
+      <stop stop-color="#a4c9ff"/><stop offset="1" stop-color="#5385ff"/>
+    </linearGradient>
+    <g id="slice" stroke-linejoin="round" stroke-width="1.4">
+      <path d="M-43 0 0 20 43 0V9L0 29-43 9Z" fill="#1b3966" stroke="#7194c8"/>
+      <path d="M0 20 43 0V9L0 29Z" fill="#11274b" stroke="#7194c8"/>
+      <path d="M-43 0 0-20 43 0 0 20Z" fill="#2b5082" stroke="#91b1e1"/>
+      <path d="M-34 9-26 13" stroke="#64e3be" stroke-width="3" stroke-linecap="round"/>
+    </g>
+    <g id="server">
+      <use xlink:href="#slice" y="26"/><use xlink:href="#slice" y="13"/><use xlink:href="#slice"/>
+    </g>
+  </defs>
+  <rect width="1120" height="218" rx="20" fill="url(#background)"/>
+  <rect width="1120" height="218" rx="20" fill="url(#grid)" mask="url(#right)"/>
+  <g font-family="Inter, system-ui, sans-serif">
+    <text x="50" y="104" font-weight="750" letter-spacing="-2.4" font-size="58" fill="#f7faff">Distributed Cache</text>
+    <text x="53" y="149" font-size="23" fill="#bdd0ef">One Go binary for HTTP and Redis clients</text>
+  </g>
+  <g stroke="#769efa" stroke-width="2" fill="none">
+    <path d="M699 99 829 39Q842 33 855 39L985 99"/>
+    <path d="m739 74-10 12 16 1m200-13 10 12-16 1" stroke="#bdceff" stroke-linejoin="round"/>
+  </g>
+  <use xlink:href="#server" x="699" y="110"/>
+  <use xlink:href="#server" x="985" y="110"/>
+  <g transform="translate(842 47)">
+    <use xlink:href="#server"/>
+    <path d="M-43 0 0-20 43 0 0 20Z" fill="url(#top)" stroke="#d0e6ff" stroke-width="1.5"/>
+    <path d="m-16 0 16-7.5L16 0 0 7.5Z" fill="#234ceb" stroke="#e5f3ff"/>
+  </g>
+  <g font-family="ui-monospace, Consolas, monospace" font-size="15" letter-spacing="1.8" text-anchor="middle">
+    <text x="699" y="191" fill="#b8d0f7">FOLLOWER</text>
+    <text x="842" y="129" font-weight="700" fill="#e1ebff">LEADER</text>
+    <text x="985" y="191" fill="#b8d0f7">FOLLOWER</text>
+  </g>
+</svg>

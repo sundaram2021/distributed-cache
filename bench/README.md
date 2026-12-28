@@ -25,11 +25,10 @@ Each cell is the median of three runs. Rates count individual commands. Latency 
 | 90% GET, 4 KiB values | Previous | 45,453 | 32.60 | 164.32 | 99.0 |
 | 90% GET, 4 KiB values | Distributed Cache | 245,351 | 6.09 | 38.01 | 91.7 |
 | 90% GET, 4 KiB values | Redis 8.0.2 | 221,705 | 6.48 | 33.85 | 80.2 |
-| SET then DEL, unique keys | Previous | Failed | — | — | 103.1 |
 | SET then DEL, unique keys | Distributed Cache | 633,531 | 10.13 | 47.75 | 17.1 |
 | SET then DEL, unique keys | Redis 8.0.2 | 1,367,396 | 5.46 | 18.41 | 7.2 |
 
-All three previous-build churn runs ended early with write errors. Their RSS is measured at failure. The new build and Redis completed all pairs. The new build led on median throughput for unpipelined mixed traffic and 4 KiB values. Redis had lower p99 latency in both cases and used less peak memory across all six workloads.
+The current build led on throughput for unpipelined mixed traffic and 4 KiB values. Redis had lower p99 latency in both cases and used less peak memory across all six workloads. See the [unique-key retest](#unique-key-retest) for a completed comparison with the previous build.
 
 ### Larger burst
 
@@ -39,6 +38,22 @@ One additional run sent **8,388,608 commands per server** with 128 clients and 1
 | --- | ---: | ---: | ---: |
 | Distributed Cache | 449,609 | 120.05 | 26.2 |
 | Redis 8.0.2 | 1,225,078 | 39.73 | 10.7 |
+
+## Unique-key retest
+
+Each run created and deleted **524,288 distinct keys**. The client checked every SET and DEL reply. The previous build retained a revision for every deleted key and exhausted its 64 MiB metadata budget in all three [original runs](results.jsonl). Those partial runs have no valid throughput score.
+
+The [current build](https://github.com/sundaram2021/distributed-cache/commit/41d0d1344405597a79987c777ef5b1eba120b7a6) frees that metadata in standalone memory-only mode. It completed three more runs at the default 64 MiB. For a full comparison with the old build, we also ran both Go binaries at **128 MiB**. This setting limits revision metadata, not total process memory. Redis ran unchanged in each series.
+
+| Series | Server | Commands/s | Pipeline p99 ms | Peak MiB |
+| --- | --- | ---: | ---: | ---: |
+| Default, 64 MiB | Distributed Cache | 365,519 | 94.04 | 17.4 |
+| Default, 64 MiB | Redis 8.0.2 | 828,896 | 41.99 | 7.2 |
+| Comparison, 128 MiB | Previous | 75,152 | 288.50 | 165.6 |
+| Comparison, 128 MiB | Distributed Cache | 300,291 | 111.64 | 17.4 |
+| Comparison, 128 MiB | Redis 8.0.2 | 536,869 | 82.41 | 7.3 |
+
+Each row is the median of three completed runs. Throughput varied across sessions, including for Redis. Compare servers within a series. The [main table](../README.md#performance) uses the original six-workload run. [All 15 retest runs](churn.jsonl) are recorded separately.
 
 ## Three-node Raft
 
@@ -76,4 +91,11 @@ git archive 2ffdad925487db169db7ffba6746f0c07716e760 | tar -x -C "$before"
 python3 bench/run.py --baseline "$before/cache" --rounds 3 > comparison.jsonl
 ```
 
-To repeat only a specific workload, pass `--case mixed`, `--case churn`, `--case raft-get` or another case from [run.py](run.py). The previous build is expected to reject writes during churn. Inspect the `error` field in the JSON output.
+To rerun just the unique-key test, use the two commands below. When you supply `--baseline`, the runner gives both Go builds 128 MiB for this workload only. The server default remains 64 MiB. An unexpected reply stops the run.
+
+```sh
+python3 bench/run.py --case churn --rounds 3
+python3 bench/run.py --case churn --baseline "$before/cache" --rounds 3
+```
+
+To test a different revision limit, add `--churn-budget-mib N`. To reproduce the original write rejection, use `--churn-budget-mib 64` with the previous build.

@@ -2,7 +2,6 @@
 import argparse
 import contextlib
 import json
-import os
 from pathlib import Path
 import secrets
 import shutil
@@ -16,7 +15,13 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--baseline", type=Path, help="optional pre-change cache executable")
 parser.add_argument("--rounds", type=int, default=3)
 parser.add_argument("--case", action="append", help="limit to specified case(s)")
+parser.add_argument("--churn-budget-mib", type=int,
+                    help="revision budget for the unique-key test (64 MiB, or 128 with --baseline)")
 args = parser.parse_args()
+if args.churn_budget_mib is None:
+    args.churn_budget_mib = 128 if args.baseline else 64
+if not 0 < args.churn_budget_mib < (1 << 43):
+    parser.error("--churn-budget-mib must be a positive number of MiB that fits in int64")
 root = Path(__file__).resolve().parents[1]
 http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 # mode, clients, pipeline, total commands, value bytes, keys
@@ -56,7 +61,7 @@ def wait_until(check, processes):
     raise TimeoutError("server readiness")
 
 
-def start(engine, binary, raft, folder, processes):
+def start(engine, binary, raft, folder, processes, revision_budget):
     def launch(*argv):
         processes.append(subprocess.Popen([binary, *argv], cwd=folder, stdout=subprocess.DEVNULL,
                                           stderr=subprocess.DEVNULL))
@@ -73,6 +78,8 @@ def start(engine, binary, raft, folder, processes):
         return wait_until(ping, processes)
 
     config = {"server": {"rate_limit_rps": 100000000}, "cache": {"enable_compression": False}}
+    if revision_budget is not None:
+        config["cache"]["version_budget_bytes"] = revision_budget
     (folder / "config.json").write_text(json.dumps(config))
     count = 3 if raft else 1
     all_ports = ports(2 * count)
@@ -108,23 +115,24 @@ def high_water(pid):
 def run(engine, binary, case, iteration, load):
     mode, clients, depth, commands, size, keys = cases[case]
     raft = case.startswith("raft-")
+    # The old build retains one revision for each of the 524,288 unique
+    # keys. Give both Go builds the same headroom for this workload only.
+    budget = args.churn_budget_mib << 20 if case == "churn" and engine != "redis" else None
     with tempfile.TemporaryDirectory() as directory:
         processes = []
         try:
-            port = start(engine, binary, raft, Path(directory), processes)
+            port = start(engine, binary, raft, Path(directory), processes, budget)
             cmd = [load, "-port", str(port), "-clients", str(clients), "-depth", str(depth),
                    "-n", str(commands), "-mode", mode, "-keys", str(keys or 1), "-bytes", str(size)]
             r = subprocess.run(cmd, capture_output=True, text=True, timeout=330)
             result = {"case": case, "round": iteration, "engine": engine, "keys": keys}
+            if budget is not None:
+                result["version_budget_bytes"] = budget
             if not raft:
                 result["peak_rss_kib"] = high_water(processes[0].pid)
             if r.returncode:
-                # The previous implementation runs out of revision budget on this workload.
-                if case != "churn" or engine != "baseline" or "reply mismatch" not in r.stderr or "-ERR" not in r.stderr:
-                    raise RuntimeError(f"{result}: {r.stderr}")
-                result["error"] = r.stderr.strip()
-            else:
-                result.update(json.loads(r.stdout))
+                raise RuntimeError(f"{result}: {r.stderr}")
+            result.update(json.loads(r.stdout))
             print(json.dumps(result), flush=True)
         finally:
             for p in processes:
