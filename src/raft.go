@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"io"
 	"net/http"
 	"net/url"
@@ -41,8 +42,13 @@ type raftGroup struct {
 	state       *committedCache
 	// Only the leader runs mutations. A barrier at the start of each term
 	// commits an entry in this term and drains replay before serving clients.
-	gate      sync.Mutex
-	readyTerm uint64
+	gate         sync.RWMutex // membership changes exclude all data operations
+	seed         maphash.Seed
+	writers      [256]sync.Mutex
+	probe        sync.Mutex
+	started      atomic.Uint64
+	readyTerm    atomic.Uint64
+	verifiedTerm uint64 // protected by probe
 }
 
 func parseMembers(spec, id string) (raft.Configuration, []string, string, error) {
@@ -134,7 +140,7 @@ func OpenRaftServerWithOptions(spec, id, dir string, security SecurityConfig, op
 	}
 	cs := newCacheServer(peers, id)
 	g := &raftGroup{
-		id: id, adminToken: opts.AdminToken, catalog: catalog, catalogHash: configHash(catalog),
+		id: id, seed: maphash.MakeSeed(), adminToken: opts.AdminToken, catalog: catalog, catalogHash: configHash(catalog),
 		state: &committedCache{cache: cs.cache, items: make(map[string]record)},
 	}
 	cs.raft = g
@@ -236,9 +242,13 @@ func (g *raftGroup) serveStatus(w http.ResponseWriter, _ *http.Request) {
 	json.NewEncoder(w).Encode(g.status())
 }
 
-// VerifyLeader contacts a majority even when there are no writes. The
-// term check prevents a request straddling two leaderships from succeeding.
+// Requests that are already waiting when the next probe starts may share
+// its result. A caller arriving during a probe must wait for a later one.
+// No lease, cached time window or background verification is involved.
 func (g *raftGroup) verify(ctx context.Context) (uint64, error) {
+	seen := g.started.Load()
+	g.probe.Lock()
+	defer g.probe.Unlock()
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
@@ -246,37 +256,65 @@ func (g *raftGroup) verify(ctx context.Context) (uint64, error) {
 	if g.node.State() != raft.Leader {
 		return 0, errRaftUnavailable
 	}
-	if term != g.readyTerm {
+	if term != g.readyTerm.Load() {
 		if g.node.Barrier(2*time.Second).Error() != nil {
 			return 0, errRaftUnavailable
 		}
-		g.readyTerm = term
+		g.readyTerm.Store(term)
+		g.verifiedTerm = 0
 	}
-	if g.node.VerifyLeader().Error() != nil || g.node.CurrentTerm() != term || g.node.State() != raft.Leader {
+	if seen == g.started.Load() || g.verifiedTerm != term {
+		g.started.Add(1)
+		g.verifiedTerm = 0
+		if g.node.VerifyLeader().Error() != nil {
+			return 0, errRaftUnavailable
+		}
+		g.verifiedTerm = term
+	}
+	if !g.leads(term) {
 		return 0, errRaftUnavailable
 	}
 	return term, ctx.Err()
 }
 
+func (g *raftGroup) leads(term uint64) bool {
+	return g.node.State() == raft.Leader && g.node.CurrentTerm() == term
+}
+
 func (g *raftGroup) read(ctx context.Context, key string) (record, bool, error) {
-	g.gate.Lock()
-	defer g.gate.Unlock()
-	if _, err := g.verify(ctx); err != nil {
+	g.gate.RLock()
+	defer g.gate.RUnlock()
+	term, err := g.verify(ctx)
+	if err != nil {
 		return record{}, false, err
 	}
 	value, ok := g.state.get(key, true)
+	if !g.leads(term) {
+		return record{}, false, errRaftUnavailable
+	}
 	return value, ok, nil
 }
 
 func (g *raftGroup) change(ctx context.Context, key string, mutate mutation) (record, bool, error) {
-	g.gate.Lock()
-	defer g.gate.Unlock()
+	if err := ctx.Err(); err != nil {
+		return record{}, false, err
+	}
+	// Keep per-key read/modify/write atomic through Apply. Different stripes
+	// can fill the Raft log pipeline while waiting for disk and the network.
+	lock := &g.writers[maphash.String(g.seed, key)%uint64(len(g.writers))]
+	lock.Lock()
+	defer lock.Unlock()
+	g.gate.RLock()
+	defer g.gate.RUnlock()
 	term, err := g.verify(ctx)
 	if err != nil {
 		return record{}, false, err
 	}
 	previous, exists := g.state.get(key, false)
 	next, write, err := mutate(previous, exists)
+	if !g.leads(term) {
+		return record{}, false, errRaftUnavailable
+	}
 	if err != nil || !write {
 		return record{}, exists, err
 	}
@@ -294,7 +332,7 @@ func (g *raftGroup) change(ctx context.Context, key string, mutate mutation) (re
 	}
 	f := g.node.Apply(data, 2*time.Second)
 	if f.Error() != nil {
-		g.readyTerm = 0
+		g.readyTerm.Store(0)
 		return record{}, exists, errRaftUnavailable
 	}
 	if e, ok := f.Response().(error); ok {
@@ -319,7 +357,6 @@ type committedCache struct {
 func (s *committedCache) get(key string, touch bool) (record, bool) {
 	c := s.cache
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	r, ok := s.items[key]
 	ok = ok && !r.dead()
 	if touch {
@@ -330,6 +367,7 @@ func (s *committedCache) get(key string, touch bool) (record, bool) {
 			c.stats.Misses++
 		}
 	}
+	c.mu.Unlock() // committed records are immutable
 	if !ok {
 		return record{}, false
 	}

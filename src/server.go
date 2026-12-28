@@ -34,15 +34,16 @@ func NewRateLimiter(maxTokens, refillRate int) *RateLimiter {
 }
 
 // Allow checks if a request is allowed
-func (rl *RateLimiter) Allow() bool {
+func (rl *RateLimiter) Allow() bool { return rl.take(1) }
+func (rl *RateLimiter) take(n int) bool {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 
 	now := time.Now()
 	rl.tokens = math.Min(float64(rl.maxTokens), rl.tokens+now.Sub(rl.lastRefill).Seconds()*float64(rl.refillRate))
 	rl.lastRefill = now
-	if rl.tokens >= 1 {
-		rl.tokens--
+	if rl.tokens >= float64(n) {
+		rl.tokens -= float64(n)
 		return true
 	}
 	return false
@@ -87,6 +88,7 @@ func NewCacheServer(peers []string) *CacheServer {
 
 func NewCacheServerWithID(peers []string, id string) *CacheServer {
 	cs := newCacheServer(peers, id)
+	cs.cache.localOnly = len(cs.peers) == 1
 	cs.start(5 * time.Second)
 	return cs
 }
@@ -279,7 +281,7 @@ func (cs *CacheServer) handleSet(r *http.Request) (int, string) {
 	}
 
 	// Forward at most once. A forwarded write still needs a coordinator.
-	if cs.raft == nil && r.Header.Get(forwardedSetHeader) != "true" {
+	if cs.raft == nil && len(cs.peers) > 1 && r.Header.Get(forwardedSetHeader) != "true" {
 		targets := cs.hash.GetNodes(req.Key, cs.config.Cluster.ReplicationFactor)
 		if len(targets) == 0 {
 			return http.StatusServiceUnavailable, "No available nodes"
@@ -315,6 +317,9 @@ func (cs *CacheServer) handleSet(r *http.Request) (int, string) {
 func (cs *CacheServer) coordinate(ctx context.Context, key string, mutate mutation, level ConsistencyLevel) (record, bool, error) {
 	if cs.raft != nil {
 		return cs.raft.change(ctx, key, mutate)
+	}
+	if len(cs.peers) == 1 {
+		return cs.cache.change(key, mutate)
 	}
 	lock := &cs.writers[cs.hash.hash(key)%uint32(len(cs.writers))]
 	lock.Lock()

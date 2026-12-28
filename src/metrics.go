@@ -92,7 +92,7 @@ func (mc *MetricsCollector) GetDetailedMetrics() DetailedMetrics {
 	var m runtime.MemStats
 	runtime.ReadMemStats(&m)
 
-	cacheStats := mc.cache.GetStats()
+	cacheStats := mc.cache.snapshotStats(int64(m.Alloc))
 
 	systemMetrics := SystemMetrics{
 		MemoryUsage:   int64(m.Alloc),
@@ -132,6 +132,7 @@ func (mc *MetricsCollector) MetricsHandler(w http.ResponseWriter, r *http.Reques
 		{"cache_expired_total", "counter", "Expired entries removed", metrics.Cache.Expired},
 		{"cache_deletes_total", "counter", "Applied delete records", metrics.Cache.Deletes},
 		{"cache_version_bytes", "gauge", "Estimated bytes retained for record versions", metrics.Cache.VersionBytes},
+		{"cache_indexed_revisions", "gauge", "Distinct keys in the temporary revision index", int64(metrics.Cache.IndexedRevisions)},
 		{"cache_version_budget_bytes", "gauge", "Configured revision metadata budget", metrics.Cache.VersionBudget},
 		{"http_errors_total", "counter", "Recorded HTTP responses with status 400 or higher", metrics.HTTP.ErrorCount},
 	} {

@@ -9,7 +9,6 @@ import (
 	"log"
 	"runtime"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -78,6 +77,7 @@ type CacheStats struct {
 	MemoryUsage      int64
 	VersionBytes     int64
 	VersionBudget    int64
+	IndexedRevisions int
 	CompressionRatio float64
 }
 
@@ -96,10 +96,13 @@ type Cache struct {
 	cleanupTicker      *time.Ticker
 	stopCleanup        chan bool
 	compressionLevel   int
+	compressor         sync.Pool
 	versionBytes       int64
 	uncompressed       int64
 	persistenceManager *PersistenceManager
 	versions           map[string]metadata
+	localOnly          bool
+	cold               *revisionIndex
 	clock              int64
 	nodeID             string
 	stopOnce           sync.Once
@@ -109,7 +112,9 @@ type Cache struct {
 func NewCache(capacity int) *Cache {
 	cfg := DefaultConfig().Cache
 	cfg.MaxItems = max(1, capacity)
-	return configuredCache(&cfg, 6)
+	c := configuredCache(&cfg, 6)
+	c.localOnly = true
+	return c
 }
 
 func configuredCache(config *CacheConfig, compressionLevel int) *Cache {
@@ -163,48 +168,57 @@ func (c *Cache) SetBytes(key string, value []byte, ttl time.Duration) {
 
 // storeLocked installs a committed value. WAL replay uses the same path
 // as normal writes, without re-appending or double-compressing entries.
-func (c *Cache) storeLocked(key string, value []byte, expiry time.Time) {
-	atomic.AddInt64(&c.stats.Sets, 1)
+func (c *Cache) storeLocked(key string, value []byte, expiry time.Time, owned bool) {
+	c.stats.Sets++
 
 	// Compress if needed
 	compressed := false
-	processedValue := bytes.Clone(value)
+	processedValue := value
 	if c.config.EnableCompression && len(value) > c.config.CompressionThreshold {
-		encoded, err := c.compress(value)
-		if err == nil && len(encoded) < len(value) {
+		if encoded, err := c.compress(value); err == nil && len(encoded) < len(value) {
 			processedValue = encoded
 			compressed = true
 		}
 	}
-
-	item := &CacheItem{
-		Value:        processedValue,
-		Compressed:   compressed,
-		ExpiryTime:   expiry,
-		CreatedTime:  time.Now(),
-		LastAccessed: time.Now(),
-		AccessCount:  0,
-		Size:         int64(len(processedValue)), rawSize: int64(len(value)),
+	if !compressed && !owned {
+		processedValue = bytes.Clone(value)
 	}
-
-	// Remove existing item
-	if elem, found := c.items[key]; found {
+	now := time.Now()
+	item := CacheItem{
+		Value: processedValue, Compressed: compressed, ExpiryTime: expiry,
+		CreatedTime: now, LastAccessed: now,
+		Size: int64(len(processedValue)), rawSize: int64(len(value)),
+	}
+	if elem := c.items[key]; elem != nil {
+		e := elem.Value.(*entry)
+		if c.currentSize-e.value.Size+item.Size <= c.maxSize {
+			c.currentSize += item.Size - e.value.Size
+			c.uncompressed += item.rawSize - e.value.rawSize
+			c.stats.CurrentSize = c.currentSize
+			*e.value = item
+			e.freq = 0
+			c.lruList.MoveToFront(elem)
+			if c.evictionPolicy == LFU {
+				heap.Fix(&c.lfuHeap, e.index)
+			}
+			return
+		}
 		c.removeElement(elem)
 	}
-
 	// Enforce capacity
 	c.enforceCapacity(item.Size)
 
 	// Add new item
-	elem := c.lruList.PushFront(&entry{key: key, value: item})
+	stored := item
+	elem := c.lruList.PushFront(&entry{key: key, value: &stored})
 	c.items[key] = elem
 	c.uncompressed += item.rawSize
 	if c.evictionPolicy == LFU {
 		heap.Push(&c.lfuHeap, elem.Value)
 	}
 	c.currentSize += item.Size
-	atomic.AddInt64(&c.stats.CurrentItems, 1)
-	atomic.StoreInt64(&c.stats.CurrentSize, c.currentSize)
+	c.stats.CurrentItems++
+	c.stats.CurrentSize = c.currentSize
 }
 
 // Values without an expiry are used by Redis SET without EX/PX.
@@ -224,41 +238,56 @@ func (c *Cache) Get(key string) (string, bool) {
 // GetBytes retrieves a cache entry as bytes
 func (c *Cache) GetBytes(key string) ([]byte, bool) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	atomic.AddInt64(&c.stats.Gets, 1)
-
-	elem, found := c.items[key]
-	if !found {
-		atomic.AddInt64(&c.stats.Misses, 1)
-		return nil, false
+	v := c.lookupLocked(key, false)
+	c.mu.Unlock()
+	if v.compressed {
+		data, ok, _ := v.read(c)
+		return data, ok
 	}
+	return bytes.Clone(v.data), v.found
+}
 
-	entry := elem.Value.(*entry)
-	item := entry.value
+// localString borrows immutable bytes only until they are written to RESP.
+// Replacing an item swaps the slice and never modifies its backing array.
+func (c *Cache) localString(key string) ([]byte, bool, error) {
+	c.mu.Lock()
+	v := c.lookupLocked(key, true)
+	c.mu.Unlock()
+	return v.read(c)
+}
 
-	// Check expiration
-	if expired(item.ExpiryTime, time.Now()) {
+type cacheValue struct {
+	data                         []byte
+	found, compressed, wrongType bool
+}
+
+func (v cacheValue) read(c *Cache) ([]byte, bool, error) {
+	if v.wrongType {
+		return nil, false, errWrongType
+	}
+	if v.compressed {
+		data, err := c.decompress(v.data)
+		return data, err == nil, err
+	}
+	return v.data, v.found, nil
+}
+
+func (c *Cache) lookupLocked(key string, stringsOnly bool) cacheValue {
+	c.stats.Gets++
+	elem := c.items[key]
+	if elem != nil && expired(elem.Value.(*entry).value.ExpiryTime, time.Now()) {
 		c.removeElement(elem)
-		atomic.AddInt64(&c.stats.Expired, 1)
-		atomic.AddInt64(&c.stats.Misses, 1)
-		return nil, false
+		elem = nil
+		c.stats.Expired++
 	}
-
+	if elem == nil {
+		c.stats.Misses++
+		return cacheValue{}
+	}
 	c.touch(elem)
-	atomic.AddInt64(&c.stats.Hits, 1)
-
-	// Decompress if needed
-	value := item.Value
-	if item.Compressed {
-		var err error
-		value, err = c.decompress(item.Value)
-		if err != nil {
-			return nil, false
-		}
-	}
-
-	return bytes.Clone(value), true
+	c.stats.Hits++
+	item := elem.Value.(*entry).value
+	return cacheValue{data: item.Value, found: true, compressed: item.Compressed, wrongType: stringsOnly && c.versions[key].Kind != ""}
 }
 
 // Delete removes an item from the cache
@@ -277,7 +306,7 @@ func (c *Cache) touch(elem *list.Element) {
 	entry := elem.Value.(*entry)
 	item := entry.value
 	item.LastAccessed = time.Now()
-	atomic.AddInt64(&item.AccessCount, 1)
+	item.AccessCount++
 	entry.freq = item.AccessCount
 
 	// Update position based on eviction policy
@@ -297,10 +326,13 @@ func (c *Cache) removeElement(elem *list.Element) {
 	}
 	c.uncompressed -= entry.value.rawSize
 	delete(c.items, entry.key)
+	if c.localOnly {
+		c.forgetLocked(entry.key)
+	}
 	c.lruList.Remove(elem)
 	c.currentSize -= entry.value.Size
-	atomic.AddInt64(&c.stats.CurrentItems, -1)
-	atomic.StoreInt64(&c.stats.CurrentSize, c.currentSize)
+	c.stats.CurrentItems--
+	c.stats.CurrentSize = c.currentSize
 }
 
 func (c *Cache) enforceCapacity(newItemSize int64) {
@@ -327,7 +359,7 @@ func (c *Cache) evictItems(count int) {
 		case Random:
 			c.evictRandom()
 		}
-		atomic.AddInt64(&c.stats.Evictions, 1)
+		c.stats.Evictions++
 	}
 }
 
@@ -373,12 +405,17 @@ func (c *Cache) evictRandom() {
 
 func (c *Cache) compress(data []byte) ([]byte, error) {
 	var buf bytes.Buffer
-	writer, err := gzip.NewWriterLevel(&buf, c.compressionLevel)
-	if err != nil {
-		return nil, err
+	writer, _ := c.compressor.Get().(*gzip.Writer)
+	if writer == nil {
+		var err error
+		writer, err = gzip.NewWriterLevel(&buf, c.compressionLevel)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		writer.Reset(&buf)
 	}
-
-	_, err = writer.Write(data)
+	_, err := writer.Write(data)
 	if err != nil {
 		return nil, err
 	}
@@ -388,6 +425,8 @@ func (c *Cache) compress(data []byte) ([]byte, error) {
 		return nil, err
 	}
 
+	writer.Reset(io.Discard)
+	c.compressor.Put(writer)
 	return buf.Bytes(), nil
 }
 
@@ -438,19 +477,25 @@ func (c *Cache) cleanupExpired() {
 
 	for _, elem := range toRemove {
 		c.removeElement(elem)
-		atomic.AddInt64(&c.stats.Expired, 1)
+		c.stats.Expired++
 	}
 }
 
 // GetStats returns cache statistics
 func (c *Cache) GetStats() CacheStats {
+	return c.snapshotStats(c.getMemoryUsage())
+}
+func (c *Cache) snapshotStats(memory int64) CacheStats {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
 	stats := *c.stats
 	stats.CurrentSize = c.currentSize
-	stats.MemoryUsage = c.getMemoryUsage()
+	stats.MemoryUsage = memory
 
+	if c.cold != nil {
+		stats.IndexedRevisions = c.cold.count
+	}
 	stats.VersionBytes = c.versionBytes
 	stats.VersionBudget = c.config.VersionBudget
 	if c.uncompressed > 0 {
@@ -464,6 +509,11 @@ func (c *Cache) GetStats() CacheStats {
 func (c *Cache) Stop() {
 	c.stopOnce.Do(func() {
 		close(c.stopCleanup)
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if err := c.cold.close(); err != nil {
+			log.Printf("Close revision index: %v", err)
+		}
 		if err := c.persistenceManager.Close(); err != nil {
 			log.Printf("Close WAL: %v", err)
 		}

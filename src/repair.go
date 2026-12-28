@@ -58,6 +58,8 @@ func OpenConfiguredCacheServer(peers []string, cfg *Config, interval time.Durati
 		return nil, fmt.Errorf("open WAL: %w", err)
 	}
 	cs.cache.persistenceManager = pm
+	// Durable nodes preserve deletion history for WAL snapshots and replay.
+	cs.cache.localOnly = len(cs.peers) == 1 && security.PeerToken == "" && pm == nil
 	if err := pm.LoadFromWAL(cs.cache); err != nil {
 		cs.Close()
 		return nil, fmt.Errorf("recover WAL: %w", err)
@@ -129,7 +131,13 @@ func (cs *CacheServer) RepairHandler(w http.ResponseWriter, r *http.Request) {
 	missing := make([]int, 0)
 	cs.cache.mu.RLock()
 	for i, h := range candidates {
-		if h.Version.compare(cs.cache.versions[string(h.Key)].Version) > 0 {
+		m, err := cs.cache.revisionLocked(string(h.Key))
+		if err != nil {
+			cs.cache.mu.RUnlock()
+			http.Error(w, "revision lookup failed", 500)
+			return
+		}
+		if h.Version.compare(m.Version) > 0 {
 			missing = append(missing, i)
 		}
 	}
@@ -150,6 +158,31 @@ func (cs *CacheServer) repairPeer(ctx context.Context, peer string) error {
 		}
 	}
 	cs.cache.mu.RUnlock()
+	if err := cs.sendHints(ctx, peer, hints); err != nil {
+		return err
+	}
+	var after []byte
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		cs.cache.mu.RLock()
+		batch, next, err := cs.cache.coldPageLocked(after)
+		cs.cache.mu.RUnlock()
+		if err != nil {
+			return err
+		}
+		if err = cs.sendHints(ctx, peer, batch); err != nil {
+			return err
+		}
+		if next == nil {
+			return nil
+		}
+		after = next
+	}
+}
+
+func (cs *CacheServer) sendHints(ctx context.Context, peer string, hints []hint) error {
 	for len(hints) > 0 {
 		n := min(repairBatch, len(hints))
 		batch := hints[:n]
@@ -178,8 +211,11 @@ func (cs *CacheServer) repairPeer(ctx context.Context, peer string) error {
 				return errors.New("invalid repair index")
 			}
 			cs.cache.mu.RLock()
-			r, live := cs.cache.currentLocked(string(batch[i].Key))
+			r, live, err := cs.cache.currentLocked(string(batch[i].Key))
 			cs.cache.mu.RUnlock()
+			if err != nil {
+				return err
+			}
 			if !live && !r.dead() {
 				continue
 			}

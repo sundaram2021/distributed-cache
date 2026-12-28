@@ -59,22 +59,27 @@ func (m metadata) dead() bool {
 
 // Keep a version fence after a delete or expiry so a delayed packet cannot
 // bring back an old value. A capacity eviction is local to this node.
-func (c *Cache) currentLocked(key string) (record, bool) {
-	r := record{metadata: c.versions[key], Key: []byte(key)}
+func (c *Cache) currentLocked(key string) (record, bool, error) {
+	m, err := c.revisionLocked(key)
+	if err != nil {
+		return record{}, false, err
+	}
+	r := record{metadata: m, Key: []byte(key)}
 	elem := c.items[key]
 	if r.dead() || elem == nil {
-		return r, false
+		return r, false, nil
 	}
 	item := elem.Value.(*entry).value
-	r.Value = bytes.Clone(item.Value)
-	if item.Compressed {
+	if !item.Compressed {
+		r.Value = bytes.Clone(item.Value)
+	} else {
 		value, err := c.decompress(item.Value)
 		if err != nil {
-			return r, false
+			return r, false, err
 		}
 		r.Value = value
 	}
-	return r, true
+	return r, true, nil
 }
 
 type mutation func(current record, exists bool) (next record, write bool, err error)
@@ -94,7 +99,15 @@ func deleteValue(record, bool) (record, bool, error) {
 func (c *Cache) change(key string, mutate mutation) (record, bool, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	current, exists := c.currentLocked(key)
+	var current record
+	var exists bool
+	if c.items[key] != nil {
+		var err error
+		current, exists, err = c.currentLocked(key)
+		if err != nil {
+			return record{}, false, err
+		}
+	}
 	next, write, err := mutate(current, exists)
 	if err != nil || !write {
 		return record{}, exists, err
@@ -115,7 +128,11 @@ func (c *Cache) applyReplica(r record) error {
 	if !r.valid() {
 		return errors.New("invalid replica record")
 	}
-	switch r.Version.compare(c.versions[string(r.Key)].Version) {
+	m, err := c.revisionLocked(string(r.Key))
+	if err != nil {
+		return err
+	}
+	switch r.Version.compare(m.Version) {
 	case -1:
 		return errStale
 	case 0:
@@ -135,26 +152,32 @@ func (c *Cache) installLocked(r record, durable bool) error {
 	// Bound retained revision fences, including deleted and evicted keys.
 	// Refuse growth before fsync rather than discarding a fence and allowing
 	// a late replica to resurrect stale data. This is a logical size budget.
-	key := string(r.Key)
-	previous, exists := c.versions[key]
-	delta := int64(len(r.Version.Origin) - len(previous.Version.Origin))
-	if !exists {
-		delta += int64(192 + len(key))
+	return c.installValueLocked(string(r.Key), r, durable, false)
+}
+
+func (c *Cache) installValueLocked(key string, r record, durable, owned bool) error {
+	delta := revisionSize(key, r.metadata)
+	if previous, exists := c.versions[key]; exists {
+		delta -= revisionSize(key, previous)
 	}
-	if c.config.VersionBudget > 0 && c.versionBytes+delta > c.config.VersionBudget {
-		return errors.New("revision metadata full: increase cache.version_budget_bytes")
+	if !c.localOnly || !r.dead() {
+		if err := c.reserveLocked(key, delta); err != nil {
+			return err
+		}
 	}
 	if durable && c.persistenceManager != nil {
 		if err := c.persistenceManager.append(r); err != nil {
 			return err
 		}
 	}
-	c.versionBytes += delta
 	c.clock = max(c.clock, r.Version.Tick)
-	c.versions[key] = r.metadata
 	if r.dead() {
 		if elem := c.items[key]; elem != nil {
 			c.removeElement(elem)
+		}
+		if !c.localOnly {
+			c.versionBytes += delta
+			c.versions[key] = r.metadata
 		}
 		if r.Deleted {
 			c.stats.Deletes++
@@ -165,6 +188,12 @@ func (c *Cache) installLocked(r record, durable bool) error {
 	if r.ExpiresAt != 0 {
 		expiry = time.Unix(0, r.ExpiresAt)
 	}
-	c.storeLocked(key, r.Value, expiry)
+	c.storeLocked(key, r.Value, expiry, owned)
+	// Replacement with a larger value can remove the previous item first.
+	if _, exists := c.versions[key]; !exists {
+		delta = revisionSize(key, r.metadata)
+	}
+	c.versionBytes += delta
+	c.versions[key] = r.metadata
 	return nil
 }

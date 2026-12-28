@@ -70,9 +70,11 @@ Supply `-config settings.json` for overrides. Omitted fields use defaults. Unkno
 ```
 
 - For standalone and replica stores, choose `LRU`, `LFU`, `TTL` or `Random`. The value budget counts stored bytes. Compression keeps the original when gzip would increase its size. The separate version budget charges 192 bytes per revision fence plus key and origin lengths. These are logical budgets. Allow extra memory for maps, buffers, processes and active requests.
-- Every distinct key retains its latest revision to reject stale replica writes. When the budget fills, writes requiring additional metadata fail before appending to disk. Raise the limit on all peers and restart them in turn. If an older log exceeds the new default on replay, raise the limit before restarting. Compaction preserves these fences.
+- A memory-only node without peers or a peer token releases revision metadata on delete, expiry cleanup and eviction. The live keys must still fit the configured metadata budget.
+- Replicas, peer-token receivers and WAL-backed nodes keep revisions so a delayed write cannot restore a deleted key. When 4,096 inactive revisions accumulate or the budget comes under pressure, the cache moves batches of inactive revisions into an encrypted temporary bbolt index. It never discards a live key to make room for a revision. A write can still fail if the live metadata alone exceeds the budget or the index cannot be written.
+- Put the system temporary directory (`TMPDIR` on Linux) on a writable volume with space for the historical keys. The index can grow with the number of distinct keys. Its mapped pages can count toward RSS. The index is disposable and uses a per-process key. The WAL rebuilds it on restart when enabled. Without a WAL, restart loses all local state. Watch `cache_indexed_revisions` alongside `cache_version_bytes` and free disk space. WAL compaction still needs temporary space for a per-key lookup table.
 - Raft fixes capacity at 10,000 keys and 100 MiB combined key/value data and rejects writes beyond that capacity. Leader ordering is independent of local eviction choices.
-- The shared HTTP token bucket applies to set, get and delete requests. Use connection limits, network controls and independent client quotas at your boundary. Keep untrusted traffic away from peer and administrator routes.
+- HTTP set, get and delete requests share a rate limit with RESP commands. Each command in a pipeline counts separately. Use connection limits, network controls and independent client quotas at your boundary. Keep untrusted traffic away from peer and administrator routes.
 
 ## Health and troubleshooting
 

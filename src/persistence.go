@@ -309,7 +309,11 @@ func (pm *PersistenceManager) LoadFromWAL(c *Cache) error {
 	pm.mu.Lock()
 	defer pm.mu.Unlock()
 	return pm.scan(func(r record) error {
-		if r.Version.compare(c.versions[string(r.Key)].Version) <= 0 {
+		m, err := c.revisionLocked(string(r.Key))
+		if err != nil {
+			return err
+		}
+		if r.Version.compare(m.Version) <= 0 {
 			return nil
 		}
 		return c.installLocked(r, false)
@@ -349,12 +353,35 @@ func (pm *PersistenceManager) CreateSnapshot(c *Cache) error {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	for key := range c.versions {
-		r, live := c.currentLocked(key)
+		r, live, err := c.currentLocked(key)
+		if err != nil {
+			return err
+		}
 		if live || r.dead() {
 			if err := pm.writeFrame(f, r); err != nil {
 				return err
 			}
 		}
+	}
+	var after []byte
+	for {
+		batch, next, err := c.coldPageLocked(after)
+		if err != nil {
+			return err
+		}
+		for _, h := range batch {
+			r, _, err := c.currentLocked(string(h.Key))
+			if err != nil {
+				return err
+			}
+			if err = pm.writeFrame(f, r); err != nil {
+				return err
+			}
+		}
+		if next == nil {
+			break
+		}
+		after = next
 	}
 	return f.Sync()
 }

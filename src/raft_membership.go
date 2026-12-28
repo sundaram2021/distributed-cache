@@ -317,7 +317,7 @@ func (cs *CacheServer) changeMembership(w http.ResponseWriter, r *http.Request, 
 		future = g.node.RemoveServer(target.ID, change.Index, 2*time.Second)
 	}
 	if future.Error() != nil {
-		g.readyTerm = 0
+		g.readyTerm.Store(0)
 		http.Error(w, "outcome uncertain, re-read membership from the current leader", http.StatusServiceUnavailable)
 		return
 	}

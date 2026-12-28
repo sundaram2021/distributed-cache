@@ -159,12 +159,14 @@ wait "$b" "$c" "$d"
 - Use an odd bootstrap set of at least three voters. Omitting `-raft-bootstrap` makes all listed addresses original voters. To extend an existing cluster, explicitly name its original IDs, append the new origins to `-raft-members` on every node and roll the configuration out one voter at a time. Check readiness and replication after each restart. Complete the rollout before issuing membership changes.
 - Keep the original bootstrap IDs and their addresses in the allowlist permanently, including retired seeds. Use fresh non-seed IDs for replacements. Never start a previously used seed on empty storage. Never run two instances with one identity. Membership changes require a surviving majority. Loss of a majority of disks requires a separate recovery plan.
 - Set distinct client, peer and administrator secrets. Secure files with owner-only permissions. Keep the peer token unique to this cluster. The trusted peer network uses shared credentials. Isolate retired nodes and revoke their access to secrets. Changing membership alone does not revoke a shared credential.
-- HTTP and Raft share a listener. Use directly reachable origins, allow HTTP/1.1 upgrades and long-lived connections, and issue certificates covering the advertised hostnames or IPs. Non-loopback listeners require TLS and a client token. Use `-tls-cert`, `-tls-key`, `-tls-ca` and `-auth-token-file`. See [README.md](README.md) for listener configuration.
+- HTTP and Raft share a listener. Use directly reachable origins, allow HTTP/1.1 upgrades and long-lived connections, and issue certificates covering the advertised hostnames or IPs. Non-loopback listeners require TLS and a client token. Use `-tls-cert`, `-tls-key`, `-tls-ca` and `-auth-token-file`. See [Operations](OPERATIONS.md#authentication-and-tls) for listener configuration.
 - Check voter readiness and monitor leader changes, disk space and replication lag. Use `go test -race -count=1 ./src -run '^TestRaft'` to exercise elections, snapshots, quorum loss, membership changes and restart locally.
 
 ## What a successful request means
 
 A follower forwards each data operation once to the known leader. The leader completes a barrier at the start of its term, checks majority contact and orders single-key operations. A successful write has committed on a majority and applied on the leader. Followers replay the resulting key, value, type and absolute expiry. Keep machine clocks synchronized.
+
+Different keys can have writes in flight at once. The leader holds one of 256 locks per write until Raft applies it. Operations on the same key, or keys assigned to the same lock, still serialize. Membership changes wait for data operations. Concurrent requests can share a majority check only when they arrived before the check began. A later request needs another check, even within the same term.
 
 Raft always uses a majority. `ONE` cannot lower it. `ALL` is rejected. Multi-key commands operate on one key at a time. During elections or loss of quorum, expect HTTP 503 or RESP `TRYAGAIN`. A timeout after a write can leave the result unknown. Check state before retrying a non-idempotent operation.
 

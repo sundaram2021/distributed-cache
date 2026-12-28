@@ -17,13 +17,17 @@ var ErrReadQuorum = errors.New("insufficient replica responses")
 type readSample struct {
 	Entry   record
 	Present bool
+	err     error
 }
 
 func (cs *CacheServer) sample(key string, touch bool) readSample {
 	c := cs.cache
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	r, ok := c.currentLocked(key)
+	r, ok, err := c.currentLocked(key)
+	if err != nil {
+		return readSample{err: err}
+	}
 	if touch {
 		c.stats.Gets++
 		if ok {
@@ -51,7 +55,12 @@ func (cs *CacheServer) replicaReadHandler(w http.ResponseWriter, r *http.Request
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(cs.sample(string(key), false))
+	reply := cs.sample(string(key), false)
+	if reply.err != nil {
+		http.Error(w, "revision lookup failed", 500)
+		return
+	}
+	json.NewEncoder(w).Encode(reply)
 }
 
 func (cs *CacheServer) readPeer(ctx context.Context, peer, key string, body []byte) (readSample, bool) {
@@ -113,6 +122,9 @@ func (cs *CacheServer) readRecord(ctx context.Context, key string, level Consist
 		return cs.raft.read(ctx, key)
 	}
 	best := cs.sample(key, true)
+	if best.err != nil {
+		return record{}, false, best.err
+	}
 	if level != ONE && len(cs.peers) > 1 {
 		responses, err := cs.readVotes(ctx, key, level, best)
 		if err != nil {
@@ -128,6 +140,9 @@ func (cs *CacheServer) readRecord(ctx context.Context, key string, level Consist
 			if errors.Is(err, errStale) {
 				// The local version advanced while the remote read was in flight.
 				best = cs.sample(key, false)
+				if best.err != nil {
+					return record{}, false, best.err
+				}
 			} else if err != nil {
 				// Conditional commands must not continue on stale local state.
 				return record{}, false, err

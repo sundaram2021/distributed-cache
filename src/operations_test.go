@@ -164,7 +164,10 @@ func TestStorageConfiguration(t *testing.T) {
 					t.Fatal("wrong victim")
 				}
 			}
-			if _, _, err = c.change("d", replaceValue(nil, 0)); err == nil {
+			if _, _, err = c.change("d", replaceValue(nil, 0)); err != nil || len(c.versions) != 2 || c.versionBytes != 386 {
+				t.Fatal("standalone eviction did not release metadata", err)
+			}
+			if _, _, err = c.change(strings.Repeat("x", 220), replaceValue(nil, 0)); err == nil {
 				t.Fatal("metadata budget ignored")
 			}
 			if _, _, err = c.change("a", replaceValue([]byte("123456789"), 0)); err == nil {

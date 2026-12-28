@@ -91,8 +91,8 @@ func (cs *CacheServer) ready(ctx context.Context, leaderOnly bool) bool {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 	if g.node.State() == raft.Leader {
-		g.gate.Lock()
-		defer g.gate.Unlock()
+		g.gate.RLock()
+		defer g.gate.RUnlock()
 		_, err := g.verify(ctx)
 		return err == nil && ctx.Err() == nil
 	}

@@ -47,23 +47,52 @@ func (cs *CacheServer) ServeRESP(ctx context.Context, l net.Listener, level Cons
 			stop := context.AfterFunc(ctx, func() { conn.Close() })
 			defer stop()
 			session := respSession{cs: cs, level: level, ctx: ctx, w: bufio.NewWriter(conn)}
-			reader := bufio.NewReader(conn)
+			batch := localBatch{session: &session}
+			reader := bufio.NewReader(&pipelineReader{conn, &batch})
+			var small [8]string
 			for {
-				conn.SetDeadline(time.Now().Add(2 * time.Minute))
-				args, err := readRESP(reader)
+				args, err := readArgs(reader, small[:])
 				if err != nil {
+					batch.flush()
+					session.w.Flush()
 					if !errors.Is(err, io.EOF) {
 						io.WriteString(conn, "-ERR invalid or oversized request\r\n")
 					}
 					return
 				}
-				quit := session.execute(args)
-				if err := session.w.Flush(); err != nil || quit {
-					return
+				quit := false
+				if !batch.queue(args) {
+					batch.flush()
+					quit = session.execute(args)
+				}
+				clear(args)
+				if quit || reader.Buffered() == 0 {
+					batch.flush()
+					if err := session.w.Flush(); err != nil || quit {
+						return
+					}
 				}
 			}
 		}()
 	}
+}
+
+// Flush pending replies before any blocking read, even in the middle of
+// a fragmented pipeline. Complete buffered frames can share a socket write.
+type pipelineReader struct {
+	net.Conn
+	batch *localBatch
+}
+
+func (r *pipelineReader) Read(p []byte) (int, error) {
+	r.batch.flush()
+	if err := r.batch.session.w.Flush(); err != nil {
+		return 0, err
+	}
+	if err := r.SetDeadline(time.Now().Add(2 * time.Minute)); err != nil {
+		return 0, err
+	}
+	return r.Conn.Read(p)
 }
 
 var errFrame = errors.New("invalid RESP frame")
@@ -86,6 +115,9 @@ func readLength(reader *bufio.Reader, prefix byte, limit int) (int, error) {
 // Accept only arrays of bulk strings. Each payload is read by byte count,
 // preserving embedded CRLF, NUL and non-UTF-8 bytes.
 func readRESP(reader *bufio.Reader) ([]string, error) {
+	return readArgs(reader, nil)
+}
+func readArgs(reader *bufio.Reader, args []string) ([]string, error) {
 	n, err := readLength(reader, '*', 128)
 	if err != nil {
 		return nil, err
@@ -93,7 +125,11 @@ func readRESP(reader *bufio.Reader) ([]string, error) {
 	if n == 0 {
 		return nil, errFrame
 	}
-	args := make([]string, n)
+	if n > cap(args) {
+		args = make([]string, n)
+	} else {
+		args = args[:n]
+	}
 	remaining := maxValueBytes + maxKeyBytes + 1024
 	for i := range args {
 		size, err := readLength(reader, '$', remaining)
@@ -101,6 +137,18 @@ func readRESP(reader *bufio.Reader) ([]string, error) {
 			return nil, errFrame
 		}
 		remaining -= size
+		if size+2 <= reader.Size() {
+			data, err := reader.Peek(size + 2)
+			if err != nil {
+				return nil, errFrame
+			}
+			if data[size] != '\r' || data[size+1] != '\n' {
+				return nil, errFrame
+			}
+			args[i] = string(data[:size])
+			reader.Discard(size + 2)
+			continue
+		}
 		data := make([]byte, size+2)
 		if _, err := io.ReadFull(reader, data); err != nil || data[size] != '\r' || data[size+1] != '\n' {
 			return nil, errFrame
@@ -120,9 +168,15 @@ type respSession struct {
 	clientName    string
 }
 
-func (s *respSession) line(v string)   { s.w.WriteString(v + "\r\n") }
+func (s *respSession) line(v string)   { s.w.WriteString(v); s.w.WriteString("\r\n") }
 func (s *respSession) integer(n int64) { s.line(":" + strconv.FormatInt(n, 10)) }
-func (s *respSession) bulk(v string)   { s.line("$" + strconv.Itoa(len(v))); s.line(v) }
+func (s *respSession) bulk(v string)   { s.bulkHeader(len(v)); s.line(v) }
+func (s *respSession) bulkHeader(n int) {
+	var scratch [24]byte
+	scratch[0] = '$'
+	header := strconv.AppendInt(scratch[:1], int64(n), 10)
+	s.w.Write(append(header, '\r', '\n'))
+}
 func (s *respSession) null() {
 	if s.resp3 {
 		s.line("_")
@@ -134,6 +188,15 @@ func (s *respSession) null() {
 const readFailure = "-TRYAGAIN required replicas unavailable"
 
 func (s *respSession) read(key string) {
+	if s.cs.raft == nil && (s.level == ONE || len(s.cs.peers) == 1) {
+		value, found, err := s.cs.cache.localString(key)
+		if err != nil {
+			s.line("-" + err.Error())
+			return
+		}
+		s.optional(value, found)
+		return
+	}
 	v, found, err := s.cs.readRecord(s.ctx, key, s.level)
 	if err != nil {
 		s.line(readFailure)
@@ -148,7 +211,9 @@ func (s *respSession) read(key string) {
 
 func (s *respSession) optional(value []byte, found bool) {
 	if found {
-		s.bulk(string(value))
+		s.bulkHeader(len(value))
+		s.w.Write(value)
+		s.w.WriteString("\r\n")
 	} else {
 		s.null()
 	}

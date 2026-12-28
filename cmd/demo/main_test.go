@@ -3,6 +3,9 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os/exec"
@@ -122,6 +125,23 @@ func TestDemoFailover(t *testing.T) {
 	if send(action{Op: "write", Key: key, Value: value}, 200).Node == first.ID {
 		t.Fatal("expected a write via a follower")
 	}
+	// Exercise concurrent proposals through real RESP listeners. Kill the
+	// leader only after every client has received its acknowledgement.
+	const clients, depth = 12, 8
+	replies := make(chan error, clients)
+	for i := range clients {
+		go func() {
+			replies <- writePipeline(l.members[i%len(l.members)].RESP, i, depth)
+		}()
+	}
+	for range clients {
+		if err := <-replies; err != nil {
+			t.Error(err)
+		}
+	}
+	if t.Failed() {
+		return
+	}
 	send(action{Op: "stop", Node: "unknown"}, 409)
 	send(action{Op: "stop", Node: first.ID}, 200)
 	second := await(2)
@@ -133,9 +153,43 @@ func TestDemoFailover(t *testing.T) {
 	if r.Value != value || r.Node == second.ID {
 		t.Fatalf("failed to read via follower: %+v", r)
 	}
+	for i := range clients * depth {
+		var item struct{ Value string }
+		_, err := l.request(context.Background(), second.member, fmt.Sprintf("/get?key=batch-%d", i), nil, &item)
+		if err != nil || item.Value != fmt.Sprintf("value-%d", i) {
+			t.Fatalf("acknowledged write %d after failover: %q, %v", i, item.Value, err)
+		}
+	}
 	send(action{Op: "restart", Node: first.ID}, 200)
 	await(3)
 	if send(action{Op: "read", Key: key}, 200).Value != value {
 		t.Fatal("key missing after restart")
 	}
+}
+
+func writePipeline(addr string, worker, depth int) error {
+	conn, err := net.DialTimeout("tcp", addr, 3*time.Second)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(10 * time.Second))
+	var commands strings.Builder
+	for j := range depth {
+		id := worker*depth + j
+		key, value := fmt.Sprintf("batch-%d", id), fmt.Sprintf("value-%d", id)
+		fmt.Fprintf(&commands, "*3\r\n$3\r\nSET\r\n$%d\r\n%s\r\n$%d\r\n%s\r\n", len(key), key, len(value), value)
+	}
+	if _, err = io.WriteString(conn, commands.String()); err != nil {
+		return err
+	}
+	want := strings.Repeat("+OK\r\n", depth)
+	got := make([]byte, len(want))
+	if _, err = io.ReadFull(conn, got); err != nil {
+		return err
+	}
+	if string(got) != want {
+		return fmt.Errorf("pipeline through %s: %q", addr, got)
+	}
+	return nil
 }
